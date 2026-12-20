@@ -106,17 +106,20 @@
       <span><i style="background:#3fb67d"></i>trajectory</span>
       <span><i style="background:#f0a040"></i>predicted (next 1 s)</span>
       <span><i style="background:#5aa6f0"></i>keyframes</span>
-      <span><i style="background:#ffffff"></i>camera now</span>
+      <span><i style="background:#ffffff"></i>latest keyframe</span>
     </div>
     <div class="stats mono">
       <div>state <b id="sState">–</b></div><div>keyframes <b id="sKf">–</b></div>
-      <div>map points <b id="sPts">–</b></div><div>tracked <b id="sInl">–</b></div>
-      <div>time/frame <b id="sMs">–</b></div><div>map resets <b id="sResets">–</b></div>
+      <div>map points <b id="sPts">–</b></div><div>next submap <b id="sInl">–</b></div>
+      <div>submaps · loops <b id="sSub">–</b></div><div>GPU per submap <b id="sMs">–</b></div>
+      <div>map resets <b id="sResets">–</b></div><div></div>
       <div style="grid-column: span 2">IMU <b id="sImu">–</b></div>
     </div>
-    <div class="hint">Monocular SLAM: distances are in arbitrary units (≈ 1 = typical scene depth when the map
-      started). Move the head sideways, not just turning, to start a map. With the IMU, "up" is real up once enough
-      turns have been seen; before that, it's the first camera's up.</div>
+    <div class="hint">VGGT-SLAM on the GPU: keyframes are collected as the head moves, and every submap's worth
+      is reconstructed in one go, so the map and pose update in steps every few seconds. Dots on the camera image are
+      the corners used to pick keyframes. Distances are in arbitrary units. With the IMU, "up" is real up once
+      enough turns have been seen; before that, it's the first camera's up. Dense 3D view: VGGT-SLAM's own viewer,
+      at the --viser-port of live.py (default http://localhost:8081).</div>
   </section>
 </main>
 

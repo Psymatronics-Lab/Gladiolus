@@ -1,2 +1,4 @@
 recordings/
 __pycache__
+.venv/
+third_party/

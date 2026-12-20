@@ -57,11 +57,35 @@ python3 main.py                # or launch the app from Arduino App Lab
 All receiver tools are in `firmware/receiver/`. Set them up once with uv, from the repo root:
 
 ```bash
-uv venv
+uv venv --python-preference only-system --python 3.12
 uv pip install -r firmware/receiver/requirements.txt
 ```
 
 This works on Linux and Windows using Python's built-in Bluetooth sockets; macOS is not supported.
+
+SLAM additionally needs an NVIDIA GPU (Ampere or newer recommended, about 6 GB of free memory) and VGGT-SLAM, installed once with:
+
+```bash
+firmware/receiver/setup_vggt_slam.sh
+```
+
+The script creates `.venv` from the system Python 3.12 if it doesn't exist yet, clones VGGT-SLAM 2.0, its VGGT fork and SALAD into `third_party/` at pinned commits, and installs them with CUDA PyTorch 2.3.1. It skips VGGT-SLAM's optional open-set object detection (SAM 3, Perception Encoder). Model weights (about 5 GB) download into `~/.cache/torch/hub` on the first run. For GPUs that CUDA 12.1 doesn't support, such as the RTX 50 series, pick a newer PyTorch: `TORCH_PKGS="torch==2.7.1 torchvision==0.22.1" TORCH_INDEX=https://download.pytorch.org/whl/cu128 firmware/receiver/setup_vggt_slam.sh`. Without the GPU stack, everything except SLAM still works; use `--no-slam` with the live view.
+
+### Stream viewer (no SLAM)
+
+A native window with both cameras and live audio: no SLAM, no GPU, no browser. Each frame is drawn as soon as it arrives.
+
+```bash
+uv run firmware/receiver/viewer.py AA:BB:CC:DD:EE:FF                      # live from the UNO Q
+uv run firmware/receiver/viewer.py AA:BB:CC:DD:EE:FF --record recordings  # live, and record too
+uv run firmware/receiver/viewer.py --replay recordings/<dir> --loop        # replay a recording
+```
+
+* **Keys:** M mute, + / - volume, S save a PNG snapshot of both cameras, Q or Esc quit.
+* **Under each camera:** frames per second received against the rate the UNO Q sends (green when they match), the frame count, and how often the gap between frames was more than twice the expected one.
+* **Bottom bar:** link state and throughput, left/right audio levels, the audio buffer and any audio lost on the way, and the IMU's yaw, pitch and roll.
+* **Finding dropped frames:** if the viewer also shows fewer frames than the UNO Q's `fps`, they are lost before this PC. When Bluetooth falls behind, the UNO Q keeps only the newest frame per camera; its log reports `images_dropped` every 10 s. Lower `fps`, `output_size` or `jpeg_quality` in its `config.py` to fit the link.
+* `--scale 3` makes the window bigger; `--no-audio` turns playback off.
 
 ### Live view (web page)
 
@@ -73,17 +97,20 @@ uv run firmware/receiver/live.py --replay recordings/<dir> --loop      # replay 
 
 Then open http://localhost:8080. The page shows:
 
-* **Both camera streams.** The SLAM camera has its features drawn on top: green dots are tracked map points, yellow dots are unmatched features.
+* **Both camera streams.** The SLAM camera has the corners used for keyframe selection drawn on top.
 * **Live audio.** Playback is off until you press Play (browsers require a click). Audio is only sent to the page while it plays.
 * **The headset pose from the IMU,** as a 3D model. **Zero** shows the orientation relative to the moment you pressed it.
-* **The SLAM map:** coloured map points, the camera trajectory, keyframes, the current camera, and a constant-velocity forecast of the next second. Drag to orbit, shift-drag or right-drag to pan, scroll to zoom, double-click to reset the view.
+* **The SLAM map:** coloured map points (a sample of the dense map), the keyframe trajectory, the latest keyframe's camera, and a constant-velocity forecast of the next second. Drag to orbit, shift-drag or right-drag to pan, scroll to zoom, double-click to reset the view.
+* **The full dense map** is in VGGT-SLAM's own 3D viewer at http://localhost:8081.
 
 Options:
 
 * `--slam-cam 1` runs SLAM on the right camera instead.
-* `--no-slam` turns SLAM off.
+* `--no-slam` turns SLAM off (or use the stream viewer above).
 * `--calib calib.json` uses a camera calibration (see below).
-* `--hfov 75` sets the field-of-view guess used when there is no calibration.
+* `--gpu 1` runs VGGT-SLAM on the second GPU.
+* `--submap-size 8` sets the keyframes per submap: smaller updates the map more often, larger gives VGGT more context per batch.
+* `--viser-port 8081` moves VGGT-SLAM's 3D viewer; `0` turns it off.
 * `--port` changes the web port.
 
 ### Recording only
@@ -96,29 +123,26 @@ Each connection is saved to `recordings/<timestamp>/`. If audio packets are drop
 
 ### SLAM
 
-`slam.py` is a monocular keyframe SLAM:
+`slam.py` runs [VGGT-SLAM 2.0](https://github.com/MIT-SPARK/VGGT-SLAM) (MIT SPARK, RSS 2026) on an NVIDIA GPU, on one camera:
 
-* ORB features
-* two-view initialisation
-* PnP tracking against the whole map
-* triangulation between keyframes
-* local bundle adjustment
-
-It runs on one camera at 5 fps, at about 50–100 ms per frame.
-
-* **The IMU is optional.** After enough head turns, SLAM estimates the rotation between the IMU and the camera on its own; the page shows "IMU calibrated". From then on the IMU predicts rotation between frames, keeps tracking through fast turns, constrains rotation in bundle adjustment, and makes the map's "up" real up.
+* **Keyframes:** optical flow on the CPU makes a frame a keyframe once the view has moved about 8% of the image width.
+* **Submaps:** every 8 new keyframes, plus one shared with the previous submap, go through the VGGT transformer in one batch. It predicts the cameras and a dense depth map for each keyframe, in about 0.6–1.3 s on an RTX A4500.
+* **Pose graph:** submaps are joined in an SL(4) pose graph (GTSAM). SALAD image retrieval detects revisited places and closes loops, which corrects the whole trajectory.
+* **The IMU is optional** and only sets "up": after enough head turns, the rotation between the IMU and the camera is estimated from the keyframes, the page shows "IMU calibrated", and the map is shown gravity-aligned.
+* **Square pixels:** the UNO Q squeezes the 16:9 capture into 320×240. SLAM stretches each frame back to 16:9 before VGGT, using `capture_size` from the UNO Q's hello message (or the calibration). VGGT estimates the focal length itself, so no calibration is needed. A calibration still helps by undistorting the image.
 * **Limits:**
-  * Monocular SLAM has no absolute scale: map units are arbitrary, and scale drifts.
-  * There is no loop closure.
-  * The map starts only after some sideways head movement; pure turning doesn't start it.
-  * On the synthetic test the drift is roughly 5–8% of the distance travelled.
-  * If tracking is lost for more than 5 s, the map is reset.
-* **Offline run with a report:** `uv run firmware/receiver/slam.py recordings/<dir> [--calib calib.json] [--no-imu]`.
+  * The pose updates in steps, once per submap (every few seconds while walking), not every frame.
+  * Monocular SLAM has no absolute scale: map units are arbitrary.
+  * The map grows only while the head moves; standing still adds no keyframes.
+  * If the GPU falls behind, the oldest waiting keyframes are skipped.
+  * If a submap fails (for example, the GPU runs out of memory), the map is reset.
+* **Synthetic test** (60 s figure-eight walk, `synth.py`): one continuous map of 126 keyframes over the whole 17.5 m path, 8 loop closures, 0.56 m RMS error after scale alignment, no resets. The previous ORB SLAM tracked 162 of the 300 frames on the same data, with 4 resets, and its longest map covered 5.3 m.
+* **Offline run with a report:** `uv run firmware/receiver/slam.py recordings/<dir> [--calib calib.json] [--no-imu] [--gpu 0] [--viser-port 8081]`. With `--viser-port`, the dense map stays open in the browser at the end.
 * **Synthetic test data:** `uv run firmware/receiver/synth.py recordings/synth` renders a textured room seen from a walking head. It writes ground truth, so `slam.py` also prints the trajectory error.
 
-### Camera calibration (recommended for SLAM)
+### Camera calibration (optional)
 
-Without a calibration, SLAM guesses the lens from `--hfov` and the capture size. To calibrate instead:
+SLAM doesn't need a calibration, but with one it undistorts the images before VGGT. To calibrate:
 
 1. Print a checkerboard and measure one square.
 2. Record while moving the board in front of the camera: near and far, in every part of the image, tilted.

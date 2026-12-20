@@ -30,6 +30,15 @@ log = logging.getLogger("receiver")
 CONNECT_TIMEOUT_S = 20
 
 
+def require_bluetooth() -> None:
+    """Exits with an explanation if this Python was built without Bluetooth
+    sockets (e.g. the Python builds uv downloads)."""
+    if not hasattr(socket, "AF_BLUETOOTH"):
+        raise SystemExit(f"This Python ({sys.executable}) has no Bluetooth sockets (socket.AF_BLUETOOTH). "
+                         "Use the system Python: rm -rf .venv, then run firmware/receiver/setup_vggt_slam.sh "
+                         "(or: uv venv --python-preference only-system).")
+
+
 def connect_rfcomm(address: str, channel: int) -> socket.socket:
     sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
     sock.settimeout(CONNECT_TIMEOUT_S)  # without this a silent board blocks forever
@@ -141,6 +150,7 @@ def main():
     ap.add_argument("--out", default="recordings")
     ap.add_argument("--show", action="store_true", help="display camera frames (needs opencv)")
     args = ap.parse_args()
+    require_bluetooth()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     while True:  # reconnect forever; each connection is a new session

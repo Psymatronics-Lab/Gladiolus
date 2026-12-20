@@ -284,15 +284,18 @@ function onSlam(s) {
   state.slam = s;
   const st = $("sState");
   st.textContent = s.state;
-  st.style.color = s.state === "TRACKING" ? "var(--ok)" : s.state === "LOST" ? "var(--bad)" : "var(--warn)";
+  st.style.color = s.state === "TRACKING" ? "var(--ok)" : (s.state === "LOST" || s.state === "ERROR") ? "var(--bad)" : "var(--warn)";
   $("sKf").textContent = s.keyframes;
   $("sPts").textContent = s.points;
-  $("sInl").textContent = s.inliers;
-  $("sMs").textContent = `${s.ms} ms`;
+  $("sInl").textContent = s.queued === undefined ? "–"
+    : `${s.queued}/${s.target} keyframes${s.gpu_busy ? " · GPU busy" : ""}`;
+  $("sSub").textContent = s.submaps === undefined ? "–" : `${s.submaps} · ${s.loops}`;
+  $("sMs").textContent = s.submap_s ? `${s.submap_s} s` : "–";
   $("sResets").textContent = s.resets;
   const imu = s.imu || {};
   $("sImu").textContent = imu.status === "calibrated" ? `calibrated (fit ${imu.err_deg}°, ${imu.pairs} pairs)`
     : imu.status === "calibrating" ? `calibrating… (${imu.samples} keyframes; turn and nod the head)` : imu.status;
+  if (s.error) $("sImu").textContent = s.error;
   $("slamCam").textContent = `· cam${s.cam}`;
   if ($("follow").checked && s.pose && performance.now() - slamView.userMoved > 3000) {
     slamView.target = slamView.target.map((t, i) => t + (s.pose.p[i] - t) * 0.3);

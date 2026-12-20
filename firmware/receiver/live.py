@@ -8,8 +8,11 @@ the headset's pose and the SLAM map.
 Options:
     --record DIR      also record the live session (same format as receiver.py)
     --slam-cam N      camera used for SLAM (default 0); --no-slam to turn it off
-    --calib FILE      camera calibration from calibrate.py (better SLAM)
+    --calib FILE      camera calibration from calibrate.py (undistorts SLAM's input)
     --hfov DEG        field-of-view guess when there is no calibration (default 75)
+    --gpu N           CUDA device for VGGT-SLAM (default 0)
+    --submap-size N   keyframes per VGGT-SLAM submap (default 8)
+    --viser-port N    VGGT-SLAM's dense 3D viewer (default 8081; 0 turns it off)
     --port N          web server port (default 8080)
 """
 from __future__ import annotations
@@ -32,7 +35,7 @@ import cv2
 import numpy as np
 from aiohttp import WSMsgType, web
 
-from receiver import Receiver, Recorder, connect_rfcomm  # also puts protocol.py on the path
+from receiver import Receiver, Recorder, connect_rfcomm, require_bluetooth  # also puts protocol.py on the path
 from slam import CameraModel, Slam, SlamConfig, camera_for
 
 import protocol  # noqa: E402  (the UNO Q's protocol.py)
@@ -121,14 +124,18 @@ class Hub:
 
 class SlamWorker(threading.Thread):
     """Runs SLAM on the newest frame of one camera; older frames are skipped
-    if SLAM falls behind."""
+    if SLAM falls behind. VGGT-SLAM loads here, on the first frame, so that
+    loading the models doesn't hold up the Bluetooth link."""
 
-    def __init__(self, hub: Hub, cam_id: int, calib: str | None, hfov: float):
+    def __init__(self, hub: Hub, cam_id: int, calib: str | None, hfov: float, cfg: SlamConfig):
         super().__init__(daemon=True, name="slam")
         self.hub = hub
         self.cam_id = cam_id
         self.calib = calib
         self.hfov = hfov
+        self.cfg = cfg
+        self.camera: CameraModel | None = None
+        self.error: str | None = None
         self.slam: Slam | None = None
         self.cv = threading.Condition()
         self.slot = None
@@ -137,10 +144,24 @@ class SlamWorker(threading.Thread):
         self.last_map_time = 0.0
 
     def configure(self, hello):
-        if self.slam is None:
-            cam: CameraModel = camera_for(hello, self.cam_id, self.calib, self.hfov)
-            self.slam = Slam(cam, SlamConfig())
-            log.info("SLAM on cam%d, K=%s", self.cam_id, cam.K.round(1).tolist())
+        if self.camera is None:
+            self.camera = camera_for(hello, self.cam_id, self.calib, self.hfov)
+
+    def _post_state(self, state, error=None):
+        self.hub.post("slam", json.dumps({
+            "type": "slam", "cam": self.cam_id, "state": state, "error": error, "keyframes": 0, "points": 0,
+            "resets": 0, "imu": {"status": "off"}, "pose": None, "traj": [], "kfs": [], "pred": []}))
+
+    def _load(self):
+        self._post_state("LOADING")
+        try:
+            self.slam = Slam(self.camera, self.cfg)
+        except Exception as e:  # no GPU, not installed, download failed...
+            log.exception("SLAM is off")
+            self.error = f"SLAM is off: {e}"
+            self._post_state("ERROR", self.error)
+            return
+        log.info("SLAM on cam%d", self.cam_id)
 
     def submit(self, ts, jpeg):
         with self.cv:
@@ -162,6 +183,9 @@ class SlamWorker(threading.Thread):
                 ts, jpeg = self.slot
                 self.slot = None
             if self.slam is None:
+                if self.camera is None or self.error:
+                    continue
+                self._load()
                 continue
             if self.reset_requested:
                 self.reset_requested = False
@@ -385,17 +409,26 @@ def main():
     ap.add_argument("--no-slam", action="store_true")
     ap.add_argument("--calib")
     ap.add_argument("--hfov", type=float, default=75.0)
+    ap.add_argument("--gpu", type=int, default=0, help="CUDA device for VGGT-SLAM")
+    ap.add_argument("--submap-size", type=int, default=SlamConfig.submap_size)
+    ap.add_argument("--viser-port", type=int, default=SlamConfig.viser_port,
+                    help="VGGT-SLAM's dense 3D viewer; 0 turns it off")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     args = ap.parse_args()
     if not args.address and not args.replay:
         ap.error("give the UNO Q's Bluetooth address, or --replay DIR")
+    if not args.replay:
+        require_bluetooth()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     hub = Hub(loop)
-    slam = None if args.no_slam else SlamWorker(hub, args.slam_cam, args.calib, args.hfov)
+    if not args.no_slam and args.viser_port == args.port:
+        ap.error("--viser-port must differ from --port")
+    slam_cfg = SlamConfig(gpu=args.gpu, submap_size=args.submap_size, viser_port=args.viser_port)
+    slam = None if args.no_slam else SlamWorker(hub, args.slam_cam, args.calib, args.hfov, slam_cfg)
     disp = Dispatcher(hub, slam, args.record if not args.replay else None)
 
     def on_command(data):

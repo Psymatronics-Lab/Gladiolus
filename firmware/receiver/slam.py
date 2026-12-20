@@ -1,50 +1,57 @@
-"""Monocular keyframe visual SLAM for the Gladiolus ear cameras.
+"""Dense monocular SLAM for the Gladiolus ear cameras, using VGGT-SLAM 2.0
+(MIT-SPARK, RSS 2026) on an NVIDIA GPU.
 
-ORB features, two-view initialisation, PnP tracking against a local map,
-triangulation of new points between keyframes, and local bundle adjustment.
-The IMU is optional: once enough keyframes have turned the head, the rotation
-between the IMU and the camera is estimated automatically. After that, the
-IMU predicts the camera rotation between frames (which helps at 5 fps) and
-tells the map which way is up.
+Pipeline: optical flow picks keyframes on the CPU (a frame becomes a keyframe
+once the scene has moved about 8 % of the image width). Every `submap_size`
+keyframes, plus one keyframe shared with the previous submap, go through the
+VGGT transformer on the GPU in one batch. VGGT predicts the cameras and a
+dense depth map per keyframe. VGGT-SLAM joins the submaps with an SL(4) pose
+graph, and closes loops when SALAD image retrieval recognises a place.
 
-Monocular SLAM has no absolute scale: map units are arbitrary (about 1 = the
-typical scene depth at start-up) and can drift slowly.
+Poses therefore arrive in bursts, one per submap (about every 2-4 s of
+walking at 5 fps), not every frame. Monocular SLAM has no absolute scale:
+map units are arbitrary.
 
-Offline run over a recording (prints progress, and trajectory error if the
-recording has ground_truth.csv, as written by synth.py):
+The IMU is optional and does not enter the optimisation. It only tells the
+map which way is up: once keyframes have turned the head about two axes, the
+rotation between IMU and camera is estimated from them, and the map is shown
+gravity-aligned.
 
-    python slam.py RECORDING_DIR [--cam 0] [--calib calib.json] [--hfov 75] [--no-imu]
+Install once with setup_vggt_slam.sh. Offline run over a recording (prints
+progress, and trajectory error if the recording has ground_truth.csv, as
+written by synth.py):
+
+    python slam.py RECORDING_DIR [--cam 0] [--calib calib.json] [--hfov 75]
+                   [--submap-size 8] [--gpu 0] [--viser-port 8081] [--no-imu]
 
 live.py uses the Slam class for the real-time web view.
 """
 from __future__ import annotations
 
 import argparse
+import atexit
 import bisect
 import csv
 import glob
 import json
+import logging
 import math
 import os
+import shutil
+import tempfile
 import threading
 import time
-from collections import OrderedDict
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
-from scipy.optimize import least_squares
-from scipy.sparse import csr_matrix, vstack
+
+# torch, VGGT and VGGT-SLAM are imported only when a Slam is created, so the
+# rest of the receiver (and synth.py) works without the GPU stack.
+
+log = logging.getLogger("slam")
 
 # ------------------------------------------------------------------ geometry ----
-
-
-def skew(v):
-    return np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
-
-
-def exp_so3(w):
-    return cv2.Rodrigues(np.asarray(w, np.float64).reshape(3, 1))[0]
 
 
 def log_so3(R):
@@ -98,20 +105,6 @@ def slerp(q0, q1, a):
     return (math.sin((1 - a) * th) * q0 + math.sin(a * th) * q1) / math.sin(th)
 
 
-def project(K, R, t, X):
-    """World points (N,3) -> pixels (N,2) and depths (N,) for pose x_c = R X + t."""
-    Xc = X @ R.T + t
-    z = Xc[:, 2]
-    zs = np.where(np.abs(z) > 1e-9, z, 1e-9)
-    uv = np.empty((len(X), 2))
-    uv[:, 0] = K[0, 0] * Xc[:, 0] / zs + K[0, 2]
-    uv[:, 1] = K[1, 1] * Xc[:, 1] / zs + K[1, 2]
-    return uv, z
-
-
-def center(R, t):
-    return -R.T @ t
-
 
 # ------------------------------------------------------------------ camera ----
 
@@ -150,79 +143,6 @@ class CameraModel:
         with open(path) as f:
             c = json.load(f)[f"cam{cam_id}"]
         return cls(c["K"], c["size"], c.get("dist"))
-
-
-# ---------------------------------------------------------------- features ----
-
-
-class OrbExtractor:
-    """ORB keypoints spread evenly over the image. The 320x240 frames are
-    upscaled first so that ORB's border and patch sizes cost less of the image."""
-
-    def __init__(self, n_features=800, upscale=2.0, grid=(8, 6)):
-        self.n = n_features
-        self.up = upscale
-        self.grid = grid
-        self.orb = cv2.ORB_create(nfeatures=n_features * 4, scaleFactor=1.2, nlevels=6,
-                                  edgeThreshold=31, patchSize=31, fastThreshold=7)
-        self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
-
-    def __call__(self, gray):
-        img = cv2.resize(gray, None, fx=self.up, fy=self.up, interpolation=cv2.INTER_LINEAR)
-        img = self.clahe.apply(img)
-        kps = self.orb.detect(img, None)
-        empty = (np.zeros((0, 2), np.float32), np.zeros((0, 32), np.uint8))
-        if not kps:
-            return empty
-        pts = np.array([k.pt for k in kps])
-        resp = np.array([k.response for k in kps])
-        h, w = img.shape[:2]
-        gx, gy = self.grid
-        cell = (np.minimum((pts[:, 1] * gy / h).astype(int), gy - 1) * gx
-                + np.minimum((pts[:, 0] * gx / w).astype(int), gx - 1))
-        order = np.lexsort((-resp, cell))
-        cs = cell[order]
-        starts = np.r_[0, np.flatnonzero(np.diff(cs)) + 1]
-        rank = np.arange(len(order)) - np.repeat(starts, np.diff(np.r_[starts, len(order)]))
-        per_cell = max(2, int(math.ceil(1.5 * self.n / (gx * gy))))
-        keep = order[rank < per_cell]
-        keep = keep[np.argsort(-resp[keep])][: self.n]
-        sel, desc = self.orb.compute(img, [kps[i] for i in keep])
-        if desc is None or not sel:
-            return empty
-        pts = (np.array([k.pt for k in sel], np.float32) + 0.5) / self.up - 0.5
-        return pts.astype(np.float32), desc
-
-
-_BF = cv2.BFMatcher(cv2.NORM_HAMMING)
-MAX_DESC_DIST = 64
-
-
-def match_desc(d1, d2, ratio=0.8, mask=None, max_dist=MAX_DESC_DIST):
-    """Ratio-tested, one-to-one matches. Returns index arrays (i1 into d1, i2 into d2)."""
-    none = (np.zeros(0, int), np.zeros(0, int))
-    if d1 is None or d2 is None or len(d1) == 0 or len(d2) == 0:
-        return none
-    knn = _BF.knnMatch(d1, d2, k=2, mask=mask) if mask is not None else _BF.knnMatch(d1, d2, k=2)
-    i1, i2, dd = [], [], []
-    for m in knn:
-        if not m:
-            continue
-        a = m[0]
-        if a.distance >= max_dist:
-            continue
-        if len(m) > 1 and a.distance >= ratio * m[1].distance:
-            continue
-        i1.append(a.queryIdx)
-        i2.append(a.trainIdx)
-        dd.append(a.distance)
-    if not i1:
-        return none
-    i1, i2, dd = np.array(i1), np.array(i2), np.array(dd)
-    order = np.argsort(dd, kind="stable")
-    _, first = np.unique(i2[order], return_index=True)  # one query per train point
-    keep = order[first]
-    return i1[keep], i2[keep]
 
 
 # --------------------------------------------------------------------- IMU ----
@@ -339,70 +259,138 @@ class HandEye:
         return True
 
 
-# ---------------------------------------------------------------- the map ----
+
+# --------------------------------------------------------------- keyframes ----
 
 
-class Frame:
-    __slots__ = ("id", "idx", "ts", "kps", "desc", "img", "R", "tvec", "mp", "imu_R", "n_tracked")
+class KeyframeSelector:
+    """Keyframe choice by optical flow, as VGGT-SLAM's own FrameTracker: a frame
+    becomes a keyframe once corners tracked from the last keyframe have moved
+    `min_disparity` pixels on average. Also returns the tracked corners, for
+    the feature overlay in the live view."""
 
-    def __init__(self, idx, ts, kps, desc, img, imu_R):
-        self.id = -1  # keyframe id once it becomes one
-        self.idx = idx
-        self.ts = ts
-        self.kps = kps
-        self.desc = desc
-        self.img = img
-        self.imu_R = imu_R
-        self.R = np.eye(3)
-        self.tvec = np.zeros(3)
-        self.mp = np.full(len(kps), -1, np.int64)  # map point id per keypoint
-        self.n_tracked = 0
+    LK = dict(winSize=(21, 21), maxLevel=3,
+              criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
 
-    @property
-    def C(self):
-        return center(self.R, self.tvec)
+    def __init__(self, min_disparity: float):
+        self.min_disparity = min_disparity
+        self.gray = None
+        self.pts = None
 
+    def _new_keyframe(self, gray):
+        self.gray = gray
+        self.pts = cv2.goodFeaturesToTrack(gray, maxCorners=500, qualityLevel=0.01, minDistance=7, blockSize=7)
+        return True, (np.zeros((0, 2), np.float32) if self.pts is None else self.pts.reshape(-1, 2))
 
-class MapPoint:
-    __slots__ = ("id", "X", "desc", "obs", "color", "visible", "found")
-
-    def __init__(self, pid, X, desc, color):
-        self.id = pid
-        self.X = X
-        self.desc = desc
-        self.obs: dict[int, int] = {}  # keyframe id -> keypoint index
-        self.color = color
-        self.visible = 1
-        self.found = 1
+    def update(self, gray):
+        """Returns (is_keyframe, corner positions (N,2) in this frame)."""
+        if self.pts is None or len(self.pts) < 10:
+            return self._new_keyframe(gray)
+        nxt, st, _ = cv2.calcOpticalFlowPyrLK(self.gray, gray, self.pts, None, **self.LK)
+        ok = st.ravel() == 1
+        if ok.sum() < 10:
+            return self._new_keyframe(gray)
+        moved = nxt[ok].reshape(-1, 2)
+        if np.linalg.norm(moved - self.pts[ok].reshape(-1, 2), axis=1).mean() > self.min_disparity:
+            return self._new_keyframe(gray)
+        return False, moved
 
 
-@dataclass
-class SlamConfig:
-    n_features: int = 800
-    upscale: float = 2.0
-    init_min_matches: int = 60
-    init_min_parallax_deg: float = 1.0
-    search_radius_px: float = 20.0
-    track_min_inliers: int = 20
-    reproj_px: float = 3.0
-    local_kfs: int = 6
-    lost_reset_s: float = 5.0
-    predict_s: float = 1.0
-    use_imu: bool = True
+# --------------------------------------------------------------- the GPU ----
+
+VGGT_URL = "https://huggingface.co/facebook/VGGT-1B/resolve/main/model.pt"
+SALAD_URL = "https://github.com/serizba/salad/releases/download/v1.0.0/dino_salad.ckpt"
+
+
+class _NoViewer:
+    """Stands in for VGGT-SLAM's viser viewer when it is turned off."""
+
+
+class _Gpu:
+    """The networks, loaded once per process. A map reset starts a new
+    VGGT-SLAM Solver but reuses the loaded networks and the viser server."""
+
+    _lock = threading.Lock()
+    _inst: _Gpu | None = None
+
+    @classmethod
+    def get(cls, gpu: int, viser_port: int) -> _Gpu:
+        with cls._lock:
+            if cls._inst is None:
+                cls._inst = cls(gpu, viser_port)
+            return cls._inst
+
+    def __init__(self, gpu: int, viser_port: int):
+        try:
+            import torch
+            import vggt_slam.solver as solver_mod
+            from vggt.models.vggt import VGGT
+        except ImportError as e:
+            raise RuntimeError(f"VGGT-SLAM is not installed ({e}): run firmware/receiver/setup_vggt_slam.sh") from e
+        if not torch.cuda.is_available():
+            raise RuntimeError("VGGT-SLAM needs an NVIDIA GPU, but PyTorch sees no CUDA device")
+        if gpu >= torch.cuda.device_count():
+            raise RuntimeError(f"no GPU {gpu}: PyTorch sees {torch.cuda.device_count()}")
+        torch.cuda.set_device(gpu)  # VGGT-SLAM puts its tensors on "cuda", the current device
+        self.solver_mod = solver_mod
+        log.info("loading VGGT-SLAM on cuda:%d (%s); the first run downloads ~5 GB of weights",
+                 gpu, torch.cuda.get_device_name(gpu))
+        # VGGT-SLAM's loop closure expects the SALAD checkpoint in the torch hub cache.
+        torch.hub.load_state_dict_from_url(SALAD_URL, map_location="cpu")
+        model = VGGT()
+        model.load_state_dict(torch.hub.load_state_dict_from_url(VGGT_URL, map_location="cpu"))
+        self.model = model.eval().to(torch.bfloat16).to(f"cuda:{gpu}")  # as VGGT-SLAM's main_realtime.py
+        self.retrieval = solver_mod.ImageRetrieval()
+        if viser_port:
+            from vggt_slam.viewer import Viewer
+            self.viewer = Viewer(port=viser_port)
+        else:
+            self.viewer = _NoViewer()
+        log.info("VGGT-SLAM ready")
+
+    def new_solver(self, cfg: SlamConfig):
+        sm = self.solver_mod
+        sm.Viewer = lambda: self.viewer  # Solver() would otherwise start a new viser server
+        sm.ImageRetrieval = lambda: self.retrieval  # ... and reload SALAD
+        server = getattr(self.viewer, "server", None)
+        if server is not None:
+            server.scene.reset()
+            self.viewer.submap_frames.clear()
+            self.viewer.submap_frustums.clear()
+        return sm.Solver(init_conf_threshold=cfg.conf_threshold, lc_thres=cfg.lc_thres,
+                         vis_voxel_size=cfg.vis_voxel_size)
 
 
 # ------------------------------------------------------------------- SLAM ----
 
 
+@dataclass
+class SlamConfig:
+    submap_size: int = 8              # new keyframes per submap (VGGT-SLAM suggests 8 for live use)
+    min_disparity: float = 0.08       # keyframe after this much optical flow, as a fraction of image width
+    conf_threshold: float = 25.0      # percentage of the least confident depth pixels to drop
+    lc_thres: float = 0.95            # loop-closure retrieval threshold (VGGT-SLAM's default)
+    max_loops: int = 1                # loop closures per submap: 1, or 0 to turn loop closure off
+    gpu: int = 0                      # CUDA device index
+    viser_port: int = 8081            # VGGT-SLAM's own dense 3D viewer; 0 turns it off
+    vis_voxel_size: float | None = None  # thin the viser point cloud (e.g. 0.01); None keeps all
+    points_per_frame: int = 1500      # map points per keyframe for the web view
+    use_imu: bool = True
+    blocking: bool = False            # run submaps inline (offline runs) instead of on a thread
+    predict_s: float = 1.0
+
+
 class Slam:
     def __init__(self, cam: CameraModel, cfg: SlamConfig | None = None):
         self.cam = cam
-        self.K = cam.K
-        self.Kinv = np.linalg.inv(self.K)
         self.cfg = cfg or SlamConfig()
-        self.extract = OrbExtractor(self.cfg.n_features, self.cfg.upscale)
+        self.gpu = _Gpu.get(self.cfg.gpu, self.cfg.viser_port)
         self.imu = ImuBuffer()
-        self.frame_idx = 0
+        self.lock = threading.RLock()  # the solver and everything derived from it
+        self.busy = threading.Lock()   # held while a submap is on the GPU
+        self.kf_root = tempfile.mkdtemp(prefix="gladiolus-keyframes-")
+        atexit.register(shutil.rmtree, self.kf_root, True)
+        self.generation = 0
         self.resets = -1
         self.segments: list[list] = []  # trajectories of maps that were reset
         self.traj: list = []
@@ -410,616 +398,165 @@ class Slam:
 
     # ------------------------------------------------------------ public ----
     def reset(self):
-        if len(self.traj) > 2:
-            self.segments.append(self.traj)
-        self.kfs: OrderedDict[int, Frame] = OrderedDict()
-        self.points: dict[int, MapPoint] = {}
-        self.next_kf = 0
-        self.next_pt = 0
-        self.state = "INIT"
-        self.init_ref: Frame | None = None
-        self.last: Frame | None = None
-        self.prev: Frame | None = None
-        self.lost_since = None
-        self.traj: list[tuple[float, np.ndarray, np.ndarray]] = []  # (ts, C, R_wc)
-        self.handeye = HandEye()
-        self.map_version = 0
-        self.last_inliers = 0
-        self.last_ms = 0.0
-        self.resets += 1
+        with self.lock:
+            if len(self.traj) > 2:
+                self.segments.append(self.traj)
+            self.generation += 1  # a submap still on the GPU for the old map is discarded
+            self.resets += 1
+            self.solver = self.gpu.new_solver(self.cfg)
+            self.kf_dir = os.path.join(self.kf_root, f"map{self.resets}")
+            os.makedirs(self.kf_dir, exist_ok=True)
+            self.selector: KeyframeSelector | None = None
+            self.pending: list[str] = []  # keyframe images not yet in a submap
+            self.state = "INIT"
+            self.traj: list[tuple[float, np.ndarray, np.ndarray]] = []  # (ts, C, R_wc) per keyframe
+            self.handeye = HandEye()
+            self.n_points = 0
+            self.n_submaps = 0
+            self.n_loops = 0
+            self.map_version = 0
+            self.failed = False
+            self.last_ms = 0.0
+            self.submap_s = 0.0
+            self._map_cache: dict[int, list] = {}
 
     def add_imu(self, t, q_wxyz):
         if self.cfg.use_imu:
             self.imu.add(t, q_wxyz)
 
     def process(self, img_bgr, ts):
-        """Feed one camera frame. Returns the keypoints for display:
-        (kps (N,2), tracked mask (N,))."""
+        """Feed one camera frame. Cheap: keyframes are queued, and VGGT runs on
+        the GPU once a submap's worth has gathered. Returns the tracked corners
+        for display: (kps (N,2), tracked mask (N,))."""
         t0 = time.perf_counter()
-        img = self.cam.undistort(img_bgr)
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
-        kps, desc = self.extract(gray)
-        imu_R = self.imu.rotation_at(ts) if self.cfg.use_imu else None
-        f = Frame(self.frame_idx, ts, kps, desc, img, imu_R)
-        self.frame_idx += 1
-
-        if self.state == "INIT":
-            self._try_init(f)
-        elif self.state == "TRACKING":
-            if self._track(f):
-                self._after_tracked(f)
-            elif len(self.kfs) < 4:
-                self.reset()  # a map this young that loses track is not worth keeping
-            else:
-                self.state = "LOST"
-                self.lost_since = ts
-        elif self.state == "LOST":
-            if self._recover_with_imu(f) or self._relocalize(f):
-                self.state = "TRACKING"
-                self.lost_since = None
-                self.prev = None
-                self._after_tracked(f)
-            elif ts - self.lost_since > self.cfg.lost_reset_s:
-                self.reset()
-        self.last_ms = (time.perf_counter() - t0) * 1000
-        return f.kps, f.mp >= 0
-
-    # -------------------------------------------------------------- init ----
-    def _try_init(self, f):
-        if len(f.kps) < 100:
-            return
-        ref = self.init_ref
-        if ref is None or f.ts - ref.ts > 4.0:
-            self.init_ref = f
-            return
-        i1, i2 = match_desc(ref.desc, f.desc, 0.75)
-        if len(i1) < self.cfg.init_min_matches:
-            if len(i1) < self.cfg.init_min_matches // 2:
-                self.init_ref = f  # too different: start over from here
-            return
-        p1, p2 = ref.kps[i1].astype(np.float64), f.kps[i2].astype(np.float64)
-        if np.median(np.linalg.norm(p1 - p2, axis=1)) < 2.0:
-            return  # the camera hasn't moved
-        try:
-            E, inl = cv2.findEssentialMat(p1, p2, self.K, cv2.RANSAC, 0.999, 1.0)
-            if E is None or E.shape[0] < 3:
-                return
-            _, R, t, mask, X4 = cv2.recoverPose(E[:3], p1, p2, self.K, distanceThresh=100.0, mask=inl.copy())
-        except cv2.error:
-            return  # degenerate geometry
-        good = mask.ravel() > 0
-        if good.sum() < self.cfg.init_min_matches * 0.8:
-            return
-        t = t.ravel()
-        X = (X4[:3] / X4[3]).T
-        # parallax between the two viewing rays of each point
-        C2 = center(R, t)
-        r1 = X / np.linalg.norm(X, axis=1, keepdims=True)
-        r2 = X - C2
-        r2 /= np.linalg.norm(r2, axis=1, keepdims=True)
-        par = np.degrees(np.arccos(np.clip(np.sum(r1 * r2, 1), -1, 1)))
-        uv1, z1 = project(self.K, np.eye(3), np.zeros(3), X)
-        uv2, z2 = project(self.K, R, t, X)
-        e = np.maximum(np.linalg.norm(uv1 - p1, axis=1), np.linalg.norm(uv2 - p2, axis=1))
-        good &= (z1 > 0) & (z2 > 0) & (e < 2.0) & np.all(np.isfinite(X), 1)
-        if good.sum() < self.cfg.init_min_matches * 0.8:
-            return
-        if np.median(par[good]) < self.cfg.init_min_parallax_deg:
-            return  # mostly rotation so far: wait for more translation
-
-        s = 1.0 / np.median(z1[good])  # map unit = median scene depth
-        X *= s
-        t *= s
-        ref.R, ref.tvec = np.eye(3), np.zeros(3)
-        f.R, f.tvec = R, t
-        for fr in (ref, f):
-            fr.id = self.next_kf
-            self.next_kf += 1
-            self.kfs[fr.id] = fr
-        for a, b, Xi in zip(i1[good], i2[good], X[good]):
-            pid = self._new_point(Xi, f.desc[b], ref, a)
-            self.points[pid].obs[ref.id] = a
-            self.points[pid].obs[f.id] = b
-            ref.mp[a] = pid
-            f.mp[b] = pid
-        self._local_ba(iters=20)
-        # renormalise the scale after BA
-        Xs = np.array([p.X for p in self.points.values()])
-        if len(Xs) < 30:
+        if self.failed:
             self.reset()
+        img = self._prepare(img_bgr)
+        if self.selector is None:
+            self.selector = KeyframeSelector(self.cfg.min_disparity * img.shape[1])
+        is_kf, pts = self.selector.update(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
+        if is_kf:
+            # VGGT-SLAM reads keyframes from files and takes the frame id from the
+            # number in the name, so the timestamp is the name.
+            path = os.path.join(self.kf_dir, f"{ts:.6f}.png")
+            cv2.imwrite(path, img)
+            self.pending.append(path)
+            self._maybe_launch()
+        self.last_ms = (time.perf_counter() - t0) * 1000
+        scale = np.array([img_bgr.shape[1] / img.shape[1], img_bgr.shape[0] / img.shape[0]])
+        return pts * scale, np.ones(len(pts), bool)
+
+    def flush(self):
+        """Run the keyframes still queued as a last submap (offline runs)."""
+        if len(self.pending) >= 2:
+            self.busy.acquire()
+            self._run_submap(self.generation, self.solver, list(self.pending))
+            self.pending = self.pending[-1:]
+        with self.busy:  # wait for a submap still on the GPU
+            pass
+
+    # ------------------------------------------------------------ inside ----
+    def _prepare(self, img):
+        """Undistorts (with a calibration) and restores square pixels: the UNO Q
+        squeezes the 16:9 capture into 4:3, and VGGT expects square pixels.
+        VGGT estimates the focal length itself, so only the aspect matters."""
+        img = self.cam.undistort(img)
+        fx, fy = self.cam.K[0, 0], self.cam.K[1, 1]
+        if abs(fy / fx - 1) > 0.01:
+            h, w = img.shape[:2]
+            img = cv2.resize(img, (w, max(1, round(h * fx / fy))), interpolation=cv2.INTER_AREA)
+        return img
+
+    def _maybe_launch(self):
+        target = self.cfg.submap_size + 1  # + the keyframe shared with the previous submap
+        if len(self.pending) < target:
             return
-        z = (Xs @ ref.R.T + ref.tvec)[:, 2]
-        s = 1.0 / np.median(z)
-        for p in self.points.values():
-            p.X = p.X * s
-        for kf in self.kfs.values():
-            kf.tvec = kf.tvec * s
-        for kf in self.kfs.values():
-            kf.n_tracked = int((kf.mp >= 0).sum())
-            kf.img = None
-            self._add_handeye(kf)
-        self.state = "TRACKING"
-        self.prev, self.last = ref, f
-        self.traj = [(ref.ts, ref.C, ref.R.T), (f.ts, f.C, f.R.T)]
-        self.init_ref = None
-        self.map_version += 1
-
-    # ---------------------------------------------------------- tracking ----
-    def _predict(self, f):
-        last, prev = self.last, self.prev
-        R, t = last.R.copy(), last.tvec.copy()
-        if prev is not None and (f.ts - last.ts) < 3 * max(last.ts - prev.ts, 0.05) + 0.1:
-            dR = last.R @ prev.R.T
-            dt = last.tvec - dR @ prev.tvec
-            R, t = dR @ last.R, dR @ last.tvec + dt
-        if self.handeye.X is not None and last.imu_R is not None and f.imu_R is not None:
-            C = center(R, t)
-            Crel = self.handeye.camera_relative(last.imu_R, f.imu_R)
-            R = Crel.T @ last.R
-            t = -R @ C
-        return R, t
-
-    def _local_map(self, max_points=15000):
-        """Map points to search for: all of them (most recent first, up to
-        max_points). _search keeps only those that project into the image, so
-        turning back towards an area seen earlier finds its old points."""
-        pts = list(self.points.values())[-max_points:]
-        if not pts:
-            return np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros((0, 32), np.uint8)
-        pids = np.array([p.id for p in pts], np.int64)
-        X = np.array([p.X for p in pts])
-        D = np.array([p.desc for p in pts])
-        return pids, X, D
-
-    def _search(self, f, X, D, R, t, radius):
-        """Match map points to keypoints near where they project."""
-        if len(f.kps) == 0 or len(X) == 0:
-            return np.zeros(0, int), np.zeros(0, int), np.zeros(len(X), bool)
-        uv, z = project(self.K, R, t, X)
-        w, h = self.cam.size
-        vis = (z > 1e-3) & (uv[:, 0] > -5) & (uv[:, 0] < w + 5) & (uv[:, 1] > -5) & (uv[:, 1] < h + 5)
-        idx = np.flatnonzero(vis)
-        if len(idx) == 0:
-            return np.zeros(0, int), np.zeros(0, int), vis
-        d2 = ((uv[idx, None, :] - f.kps[None, :, :]) ** 2).sum(-1)
-        mask = (d2 < radius * radius).astype(np.uint8)
-        a, b = match_desc(D[idx], f.desc, 0.85, mask=mask)
-        return idx[a], b, vis
-
-    def _pose_from(self, X, uv, R0, t0, use_guess):
-        if len(X) < 8:
-            return None
-        rvec0 = cv2.Rodrigues(R0)[0]
-        try:
-            ok, rvec, tvec, inl = cv2.solvePnPRansac(
-                X.astype(np.float64), uv.astype(np.float64), self.K, None, rvec0.copy(),
-                t0.reshape(3, 1).astype(np.float64).copy(), useExtrinsicGuess=use_guess,
-                iterationsCount=200, reprojectionError=4.0, confidence=0.995,
-                flags=cv2.SOLVEPNP_ITERATIVE if use_guess else cv2.SOLVEPNP_EPNP)
-        except cv2.error:
-            return None
-        if not ok or inl is None or len(inl) < 8:
-            return None
-        return cv2.Rodrigues(rvec)[0], tvec.ravel()
-
-    def _refine(self, X, uv, R, t):
-        rvec, tvec = cv2.Rodrigues(R)[0], t.reshape(3, 1).copy()
-        for thr in (6.0, self.cfg.reproj_px):
-            p, z = project(self.K, cv2.Rodrigues(rvec)[0], tvec.ravel(), X)
-            inl = (z > 0) & (np.linalg.norm(p - uv, axis=1) < thr)
-            if inl.sum() < 6:
-                return R, t, inl
-            rvec, tvec = cv2.solvePnPRefineLM(X[inl].astype(np.float64), uv[inl].astype(np.float64),
-                                              self.K, None, rvec, tvec)
-        R, t = cv2.Rodrigues(rvec)[0], tvec.ravel()
-        p, z = project(self.K, R, t, X)
-        return R, t, (z > 0) & (np.linalg.norm(p - uv, axis=1) < self.cfg.reproj_px)
-
-    def _track(self, f, guess=None, gate=None):
-        pids, X, D = self._local_map()
-        if len(pids) < 20 or len(f.kps) < 20:
-            return False
-        R0, t0 = guess if guess is not None else self._predict(f)
-        radius = self.cfg.search_radius_px if guess is None else 10.0
-        a, b, _ = self._search(f, X, D, R0, t0, radius)
-        use_guess = True
-        if len(a) < 30:  # prediction was off: fall back to matching without it
-            recent = slice(-3000, None)  # the newest points are the likeliest to be in view
-            a, b = match_desc(D[recent], f.desc, 0.75)
-            a = a + max(len(D) - 3000, 0)
-            use_guess = False
-        pose = self._pose_from(X[a], f.kps[b], R0, t0, use_guess)
-        if pose is None:
-            return self._track_with_imu_rotation(f, pids, X, D, R0, t0)
-        R, t = pose
-        # a second, tighter search from the new pose finds more matches
-        a, b, vis = self._search(f, X, D, R, t, 6.0)
-        if len(a) < self.cfg.track_min_inliers:
-            return False
-        R, t, inl = self._refine(X[a], f.kps[b], R, t)
-        if gate is None:
-            gate = guess is None
-        if inl.sum() < self.cfg.track_min_inliers or (gate and not self._plausible(center(R, t))):
-            return self._track_with_imu_rotation(f, pids, X, D, R0, t0)
-        f.R, f.tvec = R, t
-        f.mp[:] = -1
-        f.mp[b[inl]] = pids[a[inl]]
-        for p in pids[vis]:
-            self.points[p].visible += 1
-        for p in pids[a[inl]]:
-            self.points[p].found += 1
-        self.last_inliers = int(inl.sum())
-        return True
-
-    def _plausible(self, C):
-        """A head can't move more than about half the scene depth in one frame:
-        such a jump is a wrong pose, not motion."""
-        if self.last is None:
-            return True
-        return np.linalg.norm(C - self.last.C) < 0.5 * self._median_depth(next(reversed(self.kfs.values())))
-
-    def _imu_rotation(self, f):
-        """Camera rotation (world->camera) for frame f from the IMU, if calibrated."""
-        last = self.last
-        if self.handeye.X is None or last is None or last.imu_R is None or f.imu_R is None:
-            return None
-        return self.handeye.camera_relative(last.imu_R, f.imu_R).T @ last.R
-
-    def _track_with_imu_rotation(self, f, pids, X, D, R0, t0):
-        """Fallback when too few points are matched for a full pose (typically a
-        fast turn towards an unmapped area): take the rotation from the IMU and
-        solve only the 3 translation unknowns, which needs far fewer points."""
-        R = self._imu_rotation(f)
-        if R is None:
-            return False
-        t = t0 if R0 is None else -R @ center(R0, t0)
-        a, b, vis = self._search(f, X, D, R, t, 12.0)
-        if len(a) < 8:
-            return False
-        xn = (np.c_[f.kps[b], np.ones(len(b))] @ self.Kinv.T)[:, :2]
-        Xr = X[a] @ R.T
-        inl = np.ones(len(a), bool)
-        for thr in (8.0, 5.0, self.cfg.reproj_px):
-            if inl.sum() < 6:
-                return False
-            # x (Xr_z + tz) = Xr_x + tx  ->  tx - x tz = x Xr_z - Xr_x   (and the same for y)
-            A = np.zeros((2 * inl.sum(), 3))
-            rhs = np.zeros(2 * inl.sum())
-            xi, Xi = xn[inl], Xr[inl]
-            A[0::2, 0], A[0::2, 2], rhs[0::2] = 1, -xi[:, 0], xi[:, 0] * Xi[:, 2] - Xi[:, 0]
-            A[1::2, 1], A[1::2, 2], rhs[1::2] = 1, -xi[:, 1], xi[:, 1] * Xi[:, 2] - Xi[:, 1]
-            t = np.linalg.lstsq(A, rhs, rcond=None)[0]
-            uv, z = project(self.K, R, t, X[a])
-            inl = (z > 0) & (np.linalg.norm(uv - f.kps[b], axis=1) < thr)
-        if inl.sum() < 12 or not self._plausible(center(R, t)):
-            return False
-        f.R, f.tvec = R, t
-        f.mp[:] = -1
-        f.mp[b[inl]] = pids[a[inl]]
-        for p in pids[a[inl]]:
-            self.points[p].found += 1
-        self.last_inliers = int(inl.sum())
-        return True
-
-    def _recover_with_imu(self, f):
-        """While lost, the IMU still knows the rotation: look for the map around
-        the last known position, turned the way the IMU says."""
-        R = self._imu_rotation(f)
-        if R is None:
-            return False
-        return self._track(f, guess=(R, -R @ self.last.C), gate=True) and self.last_inliers >= 25
-
-    def _relocalize(self, f):
-        if not self.points or len(f.kps) < 30:
-            return False
-        pids = np.array(list(self.points), np.int64)
-        X = np.array([self.points[p].X for p in pids])
-        D = np.array([self.points[p].desc for p in pids])
-        a, b = match_desc(D, f.desc, 0.75)
-        if len(a) < 30:
-            return False
-        pose = self._pose_from(X[a], f.kps[b], np.eye(3), np.zeros(3), False)
-        if pose is None:
-            return False
-        R, t = pose
-        # Wrong relocalisations are worse than none: check the pose against
-        # what the IMU and the elapsed time allow.
-        last = self.last
-        if last is not None:
-            R_imu = self._imu_rotation(f)
-            if R_imu is not None and np.degrees(np.linalg.norm(log_so3(R @ R_imu.T))) > 10:
-                return False
-            depth = self._median_depth(next(reversed(self.kfs.values())))
-            if np.linalg.norm(center(R, t) - last.C) > depth * (0.3 + 1.0 * (f.ts - last.ts)):
-                return False
-        if not self._track(f, guess=pose):
-            return False
-        return self.last_inliers >= 30
-
-    def _after_tracked(self, f):
-        self.prev, self.last = self.last, f
-        self.traj.append((f.ts, f.C, f.R.T))
-        if self._need_keyframe(f):
-            self._insert_keyframe(f)
+        if self.cfg.blocking:
+            self.busy.acquire()
+        elif not self.busy.acquire(blocking=False):
+            # The GPU is still on the previous submap. Drop the oldest new keyframes,
+            # but keep pending[0]: it is the keyframe shared with that submap.
+            if len(self.pending) > 2 * target:
+                self.pending = self.pending[:1] + self.pending[-(target - 1):]
+            return
+        args = (self.generation, self.solver, list(self.pending))
+        self.pending = self.pending[-1:]
+        if self.cfg.blocking:
+            self._run_submap(*args)
         else:
-            f.img = None
+            threading.Thread(target=self._run_submap, args=args, daemon=True, name="vggt-slam").start()
 
-    # --------------------------------------------------------- keyframes ----
-    def _median_depth(self, kf):
-        mp = kf.mp[kf.mp >= 0]
-        Xs = [self.points[p].X for p in mp if p in self.points]
-        if not Xs:
-            return 1.0
-        z = (np.array(Xs) @ kf.R.T + kf.tvec)[:, 2]
-        return float(np.median(z[z > 0])) if np.any(z > 0) else 1.0
-
-    def _need_keyframe(self, f):
-        ref = next(reversed(self.kfs.values()))
-        since = f.idx - ref.idx
-        baseline = np.linalg.norm(f.C - ref.C) / max(self._median_depth(ref), 1e-6)
-        n = self.last_inliers
-        if n < 80 and since >= 1 and baseline > 0.01:
-            return True  # running out of points: take what parallax there is
-        if baseline < 0.02:
-            return False  # nothing new can be triangulated yet
-        if since >= 2 and n < 0.75 * ref.n_tracked:
-            return True
-        return since >= 25 and baseline > 0.05
-
-    def _insert_keyframe(self, f):
-        f.id = self.next_kf
-        self.next_kf += 1
-        for i, p in enumerate(f.mp):
-            if p >= 0 and p in self.points:
-                self.points[p].obs[f.id] = i
-                self.points[p].desc = f.desc[i]  # keep the most recent look
-        self._triangulate(f)
-        self.kfs[f.id] = f
-        f.img = None
-        self._local_ba()
-        self._cull()
-        f.n_tracked = int((f.mp >= 0).sum())
-        self._add_handeye(f)
-        self.map_version += 1
-
-    def _add_handeye(self, kf):
-        if kf.imu_R is None:
-            return
-        self.handeye.add(kf.R.T, kf.imu_R)
-        if len(self.handeye.samples) >= 4:
-            self.handeye.solve()
-
-    def _new_point(self, X, desc, kf, kp_idx):
-        img = kf.img
-        color = (128, 128, 128)
-        if img is not None:
-            u = int(np.clip(round(kf.kps[kp_idx][0]), 0, img.shape[1] - 1))
-            v = int(np.clip(round(kf.kps[kp_idx][1]), 0, img.shape[0] - 1))
-            c = img[v, u]
-            color = (int(c[2]), int(c[1]), int(c[0])) if img.ndim == 3 else (int(c),) * 3
-        pid = self.next_pt
-        self.next_pt += 1
-        self.points[pid] = MapPoint(pid, np.asarray(X, np.float64), desc.copy(), color)
-        return pid
-
-    def _triangulate(self, kf):
-        K = self.K
-        P1 = K @ np.hstack([kf.R, kf.tvec[:, None]])
-        C1 = kf.C
-        cos_min = math.cos(math.radians(1.0))
-        for nb in list(self.kfs.values())[-4:][::-1]:
-            free1 = np.flatnonzero(kf.mp < 0)
-            free2 = np.flatnonzero(nb.mp < 0)
-            if len(free1) < 10 or len(free2) < 10:
-                continue
-            C2 = nb.C
-            if np.linalg.norm(C1 - C2) / max(self._median_depth(nb), 1e-6) < 0.01:
-                continue
-            i1, i2 = match_desc(kf.desc[free1], nb.desc[free2], 0.8)
-            if len(i1) == 0:
-                continue
-            a, b = free1[i1], free2[i2]
-            # epipolar check
-            R12 = nb.R @ kf.R.T
-            t12 = nb.tvec - R12 @ kf.tvec
-            F = self.Kinv.T @ skew(t12) @ R12 @ self.Kinv
-            p1 = np.c_[kf.kps[a], np.ones(len(a))]
-            p2 = np.c_[nb.kps[b], np.ones(len(b))]
-            l2 = p1 @ F.T
-            d = np.abs(np.sum(l2 * p2, 1)) / np.maximum(np.hypot(l2[:, 0], l2[:, 1]), 1e-9)
-            P2 = K @ np.hstack([nb.R, nb.tvec[:, None]])
-            X4 = cv2.triangulatePoints(P1, P2, kf.kps[a].T.astype(np.float64), nb.kps[b].T.astype(np.float64))
-            wgt = X4[3]
-            X = (X4[:3] / np.where(np.abs(wgt) > 1e-12, wgt, 1e-12)).T
-            uv1, z1 = project(K, kf.R, kf.tvec, X)
-            uv2, z2 = project(K, nb.R, nb.tvec, X)
-            e1 = np.linalg.norm(uv1 - kf.kps[a], axis=1)
-            e2 = np.linalg.norm(uv2 - nb.kps[b], axis=1)
-            r1, r2 = X - C1, X - C2
-            cosp = np.sum(r1 * r2, 1) / np.maximum(np.linalg.norm(r1, axis=1) * np.linalg.norm(r2, axis=1), 1e-12)
-            good = ((d < 2.5) & (z1 > 0) & (z2 > 0) & (e1 < 2.5) & (e2 < 2.5) & (cosp < cos_min)
-                    & (np.abs(wgt) > 1e-12) & np.all(np.isfinite(X), 1))
-            for ia, ib, Xi in zip(a[good], b[good], X[good]):
-                pid = self._new_point(Xi, kf.desc[ia], kf, ia)
-                self.points[pid].obs[kf.id] = ia
-                self.points[pid].obs[nb.id] = ib
-                kf.mp[ia] = pid
-                nb.mp[ib] = pid
-
-    def _delete_point(self, pid):
-        p = self.points.pop(pid, None)
-        if p is None:
-            return
-        for k, i in p.obs.items():
-            kf = self.kfs.get(k)
-            if kf is not None and kf.mp[i] == pid:
-                kf.mp[i] = -1
-
-    def _cull(self):
-        for pid, p in list(self.points.items()):
-            if p.visible >= 10 and p.found < 0.2 * p.visible:
-                self._delete_point(pid)
-
-    # --------------------------------------------------- bundle adjustment ----
-    def _local_ba(self, iters=10):
-        kf_ids = list(self.kfs)[-self.cfg.local_kfs:]
-        local = set(kf_ids)
-        pids = set()
-        for k in kf_ids:
-            mp = self.kfs[k].mp
-            pids.update(p for p in mp[mp >= 0].tolist() if p in self.points)
-        pids = sorted(pids)
-        if not pids:
-            return
-        fixed = set()
-        for p in pids:
-            fixed.update(k for k in self.points[p].obs if k not in local and k in self.kfs)
-        first = next(iter(self.kfs))
-        if first in local:
-            local.discard(first)
-            fixed.add(first)
-        if not fixed:
-            o = min(local)
-            local.discard(o)
-            fixed.add(o)
-        if not local:
-            return
-        cams = sorted(local) + sorted(fixed)
-        cidx = {k: i for i, k in enumerate(cams)}
-        nv = len(local)
-        ci, pi, uv = [], [], []
-        for j, p in enumerate(pids):
-            for k, kp in self.points[p].obs.items():
-                if k in cidx:
-                    ci.append(cidx[k])
-                    pi.append(j)
-                    uv.append(self.kfs[k].kps[kp])
-        ci, pi, uv = np.array(ci), np.array(pi), np.array(uv, np.float64)
-        R0 = np.array([self.kfs[k].R for k in cams])
-        t0 = np.array([self.kfs[k].tvec for k in cams])
-        X0 = np.array([self.points[p].X for p in pids])
-        fx, fy, cx, cy = self.K[0, 0], self.K[1, 1], self.K[0, 2], self.K[1, 2]
-        n_obs, n_par = len(ci), 6 * nv + 3 * len(pids)
-
-        def unpack(x):
-            d = x[: 6 * nv].reshape(-1, 6)
-            Rs, ts = R0.copy(), t0.copy()
-            for i in range(nv):
-                Rs[i] = exp_so3(d[i, :3]) @ R0[i]
-                ts[i] = t0[i] + d[i, 3:]
-            return Rs, ts, x[6 * nv:].reshape(-1, 3)
-
-        def transform(x):
-            Rs, ts, X = unpack(x)
-            Y = np.einsum("nij,nj->ni", Rs[ci], X[pi])
-            return Rs, ts, Y, Y + ts[ci]
-
-        def fun(x):
-            _, _, _, Xc = transform(x)
-            z = np.where(np.abs(Xc[:, 2]) > 1e-6, Xc[:, 2], 1e-6)
-            proj = np.c_[fx * Xc[:, 0] / z + cx, fy * Xc[:, 1] / z + cy]
-            return (proj - uv).ravel()
-
-        rows = np.arange(2 * n_obs).reshape(n_obs, 2)
-        var = ci < nv
-
-        def jac(x):
-            Rs, _, Y, Xc = transform(x)
-            z = np.where(np.abs(Xc[:, 2]) > 1e-6, Xc[:, 2], 1e-6)
-            Jp = np.zeros((n_obs, 2, 3))
-            Jp[:, 0, 0] = fx / z
-            Jp[:, 0, 2] = -fx * Xc[:, 0] / z ** 2
-            Jp[:, 1, 1] = fy / z
-            Jp[:, 1, 2] = -fy * Xc[:, 1] / z ** 2
-            Jx = np.einsum("nab,nbc->nac", Jp, Rs[ci])  # wrt point
-            S = np.zeros((n_obs, 3, 3))  # -[Y]x: derivative of exp(d) Y wrt d
-            S[:, 0, 1], S[:, 0, 2] = Y[:, 2], -Y[:, 1]
-            S[:, 1, 0], S[:, 1, 2] = -Y[:, 2], Y[:, 0]
-            S[:, 2, 0], S[:, 2, 1] = Y[:, 1], -Y[:, 0]
-            Jr = np.einsum("nab,nbc->nac", Jp, S)
-            r_pt = np.repeat(rows[:, :, None], 3, 2)
-            c_pt = 6 * nv + 3 * pi[:, None, None] + np.arange(3)[None, None, :]
-            c_pt = np.broadcast_to(c_pt, (n_obs, 2, 3))
-            r_list, c_list, v_list = [r_pt.ravel()], [c_pt.ravel()], [Jx.ravel()]
-            if var.any():
-                rv = rows[var]
-                cc = 6 * ci[var][:, None, None] + np.arange(6)[None, None, :]
-                Jc = np.concatenate([Jr[var], Jp[var]], axis=2)  # (m,2,6)
-                r_list.append(np.repeat(rv[:, :, None], 6, 2).ravel())
-                c_list.append(np.broadcast_to(cc, Jc.shape).ravel())
-                v_list.append(Jc.ravel())
-            return csr_matrix((np.concatenate(v_list), (np.concatenate(r_list), np.concatenate(c_list))),
-                              shape=(2 * n_obs, n_par))
-
-        # IMU rotation priors between consecutive keyframes (once the IMU-camera
-        # rotation is known): relative rotation R_i R_j^T should equal X B X^T.
-        priors = []
-        if self.handeye.X is not None:
-            seq = sorted(cams)
-            for ka, kb in zip(seq[:-1], seq[1:]):
-                A_, B_ = self.kfs[ka], self.kfs[kb]
-                if A_.imu_R is None or B_.imu_R is None or (cidx[ka] >= nv and cidx[kb] >= nv):
-                    continue
-                priors.append((cidx[ka], cidx[kb], self.handeye.camera_relative(A_.imu_R, B_.imu_R)))
-        w_rot = 1.0 / math.radians(0.5)  # 0.5 deg of IMU rotation error ~ 1 px of reprojection error
-        n_pri = len(priors)
-
-        def fun_all(x):
-            r = fun(x)
-            if not n_pri:
-                return r
-            Rs, _, _ = unpack(x)
-            pr = [w_rot * log_so3(M.T @ Rs[i] @ Rs[j].T) for i, j, M in priors]
-            return np.r_[r, np.concatenate(pr)]
-
-        def jac_all(x):
-            J = jac(x)
-            if not n_pri:
-                return J
-            Rs, _, _ = unpack(x)
-            rr, cc, vv = [], [], []
-            for n, (i, j, M) in enumerate(priors):
-                Q = Rs[i] @ Rs[j].T
-                for cam_i, block in ((i, M.T), (j, -M.T @ Q)):
-                    if cam_i >= nv:
-                        continue
-                    r_, c_ = np.meshgrid(2 * n_obs + 3 * n + np.arange(3), 6 * cam_i + np.arange(3), indexing="ij")
-                    rr.append(r_.ravel())
-                    cc.append(c_.ravel())
-                    vv.append((w_rot * block).ravel())
-            P = csr_matrix((np.concatenate(vv), (np.concatenate(rr), np.concatenate(cc))), shape=(3 * n_pri, n_par)) \
-                if vv else csr_matrix((3 * n_pri, n_par))
-            return vstack([J, P]).tocsr()
-
-        x0 = np.r_[np.zeros(6 * nv), X0.ravel()]
+    def _run_submap(self, generation, solver, paths):
+        """VGGT inference, then the pose-graph update. Called with self.busy held."""
+        t0 = time.perf_counter()
         try:
-            res = least_squares(fun_all, x0, jac=jac_all, method="trf", loss="huber", f_scale=2.0,
-                                max_nfev=iters, x_scale="jac", tr_solver="lsmr")
-        except (ValueError, np.linalg.LinAlgError):
-            return
-        Rs, ts, X = unpack(res.x)
-        if not (np.all(np.isfinite(X)) and np.all(np.isfinite(ts))):
-            return
-        for k, i in cidx.items():
-            if i < nv:
-                self.kfs[k].R, self.kfs[k].tvec = nearest_rotation(Rs[i]), ts[i]
-        for j, p in enumerate(pids):
-            self.points[p].X = X[j]
-        # drop observations that still don't fit, and points left with fewer than two
-        err = np.linalg.norm(fun(res.x).reshape(-1, 2), axis=1)
-        _, _, _, Xc = transform(res.x)
-        bad = (err > 4.0) | (Xc[:, 2] <= 0)
-        for o in np.flatnonzero(bad):
-            p = self.points.get(pids[pi[o]])
-            k = cams[ci[o]]
-            if p is None or k not in p.obs:
+            preds = solver.run_predictions(paths, self.gpu.model, self.cfg.max_loops, None, None)
+            with self.lock:
+                if generation != self.generation:
+                    return  # the map was reset meanwhile
+                solver.add_points(preds)
+                solver.graph.optimize()
+                loop = len(preds.get("detected_loops", [])) > 0
+                if self.cfg.viser_port:
+                    if loop:
+                        solver.update_all_submap_vis()
+                    else:
+                        solver.update_latest_submap_vis()
+                self._update(solver)
+                self.submap_s = time.perf_counter() - t0
+                log.info("submap %d: %d keyframes in %.2f s%s", self.n_submaps, len(paths),
+                         self.submap_s, " (loop closed)" if loop else "")
+        except Exception:
+            log.exception("VGGT-SLAM failed on a submap; the map will be reset")
+            if generation == self.generation:
+                self.failed = True
+        finally:
+            self.busy.release()
+
+    def _update(self, solver):
+        """Re-reads every keyframe pose (a loop closure moves them all)."""
+        poses = []
+        for sm in solver.map.ordered_submaps_by_key():
+            if sm.get_lc_status():
                 continue
-            kf = self.kfs[k]
-            if kf.mp[p.obs[k]] == p.id:
-                kf.mp[p.obs[k]] = -1
-            del p.obs[k]
-            if len(p.obs) < 2:
-                self._delete_point(p.id)
+            for ts, T in zip(sm.get_frame_ids(), sm.get_all_poses_world(solver.graph)):
+                if poses and ts <= poses[-1][0]:
+                    continue  # the keyframe shared with the previous submap
+                poses.append((float(ts), T[:3, 3].copy(), T[:3, :3].copy()))
+        self.traj = poses
+        self.state = "TRACKING"
+        latest = solver.map.get_latest_submap(ignore_loop_closure_submaps=True)
+        self.n_points += int((latest.conf_masks > latest.conf_threshold).sum())
+        self.n_submaps += 1
+        self.n_loops = solver.graph.get_num_loops()
+        self.map_version += 1
+        if self.cfg.use_imu:
+            self._calibrate_up()
+
+    def _calibrate_up(self):
+        he = HandEye()
+        for ts, _, R_wc in self.traj[-60:]:
+            R_imu = self.imu.rotation_at(ts)
+            if R_imu is not None:
+                he.add(R_wc, R_imu)
+        if he.solve() or self.handeye.A is None:
+            self.handeye = he  # keep the last good fit if this one fails
+
+    def _sampled(self, sm):
+        """A fixed random sample of each keyframe's confident points, in submap
+        coordinates (cached: only the submap's place in the world changes)."""
+        key = sm.get_id()
+        if key not in self._map_cache:
+            rng = np.random.default_rng(key)
+            out = []
+            for i in range(len(sm.pointclouds)):
+                idx = np.flatnonzero(sm.conf_masks[i].reshape(-1) > sm.conf_threshold)
+                if len(idx) > self.cfg.points_per_frame:
+                    idx = rng.choice(idx, self.cfg.points_per_frame, replace=False)
+                out.append((i, sm.pointclouds[i].reshape(-1, 3)[idx].astype(np.float64),
+                            sm.colors[i].reshape(-1, 3)[idx]))
+            self._map_cache[key] = out
+        return self._map_cache[key]
 
     # ------------------------------------------------------------ output ----
     def display_rotation(self):
@@ -1034,7 +571,7 @@ class Slam:
         if self.state != "TRACKING" or len(self.traj) < 3:
             return []
         now = self.traj[-1][0]
-        recent = [(t, C) for t, C, _ in self.traj if now - t <= 1.0]
+        recent = [(t, C) for t, C, _ in self.traj if now - t <= 3.0]  # keyframes are sparse
         if len(recent) < 3:
             return []
         ts = np.array([t for t, _ in recent]) - now
@@ -1046,44 +583,63 @@ class Slam:
         return [c0 + v * s for s in steps]
 
     def snapshot(self, max_traj=3000):
-        A = self.display_rotation()
-        traj = self.traj[-max_traj:]
-        cur = None
-        if self.state == "TRACKING" and self.last is not None:
-            cur = {"p": (A @ self.last.C).tolist(), "R": (A @ self.last.R.T).ravel().tolist()}
-        he = self.handeye
-        imu = {"status": "off"}
-        if self.cfg.use_imu:
-            if he.X is not None:
-                imu = {"status": "calibrated", "err_deg": round(he.err_deg, 2), "pairs": he.pairs}
-            elif self.imu.t:
-                imu = {"status": "calibrating", "samples": len(he.samples)}
-            else:
-                imu = {"status": "no data"}
-        return {
-            "state": self.state,
-            "keyframes": len(self.kfs),
-            "points": len(self.points),
-            "inliers": self.last_inliers if self.state == "TRACKING" else 0,
-            "ms": round(self.last_ms, 1),
-            "resets": self.resets,
-            "imu": imu,
-            "pose": cur,
-            "traj": [(A @ C).round(4).tolist() for _, C, _ in traj],
-            "kfs": [(A @ kf.C).round(4).tolist() for kf in self.kfs.values()],
-            "pred": [(A @ C).round(4).tolist() for C in self.prediction()],
-            "map_version": self.map_version,
-        }
+        with self.lock:
+            A = self.display_rotation()
+            traj = self.traj[-max_traj:]
+            cur = None
+            if traj:
+                _, C, R_wc = traj[-1]
+                cur = {"p": (A @ C).tolist(), "R": (A @ R_wc).ravel().tolist()}
+            he = self.handeye
+            imu = {"status": "off"}
+            if self.cfg.use_imu:
+                if he.X is not None:
+                    imu = {"status": "calibrated", "err_deg": round(he.err_deg, 2), "pairs": he.pairs}
+                elif self.imu.t:
+                    imu = {"status": "calibrating", "samples": len(he.samples)}
+                else:
+                    imu = {"status": "no data"}
+            centers = [(A @ C).round(4).tolist() for _, C, _ in traj]
+            return {
+                "state": self.state,
+                "keyframes": len(self.traj),
+                "points": self.n_points,
+                "queued": len(self.pending),
+                "target": self.cfg.submap_size + 1,
+                "gpu_busy": self.busy.locked(),
+                "submaps": self.n_submaps,
+                "loops": self.n_loops,
+                "ms": round(self.last_ms, 1),
+                "submap_s": round(self.submap_s, 2),
+                "resets": self.resets,
+                "imu": imu,
+                "pose": cur,
+                "traj": centers,
+                "kfs": centers,
+                "pred": [(A @ C).round(4).tolist() for C in self.prediction()],
+                "map_version": self.map_version,
+            }
 
     def map_arrays(self, max_points=40000):
         """Map points in display coordinates (float32 N,3) and colours (uint8 N,3 RGB)."""
-        pts = list(self.points.values())[-max_points:]
-        if not pts:
+        X, col = [], []
+        with self.lock:
+            solver, A = self.solver, self.display_rotation()
+            for sm in solver.map.ordered_submaps_by_key():
+                if sm.get_lc_status():
+                    continue
+                for i, P, c in self._sampled(sm):
+                    H = solver.graph.get_homography(sm.get_id() + i)  # SL(4): divide by w
+                    w = P @ H[3, :3] + H[3, 3]
+                    X.append((P @ H[:3, :3].T + H[:3, 3]) / w[:, None])
+                    col.append(c)
+        if not X:
             return np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8)
-        A = self.display_rotation()
-        X = np.array([p.X for p in pts]) @ A.T
-        col = np.array([p.color for p in pts], np.uint8)
-        return X.astype(np.float32), col
+        X, col = np.concatenate(X), np.concatenate(col)
+        if len(X) > max_points:
+            keep = np.linspace(0, len(X) - 1, max_points).astype(int)
+            X, col = X[keep], col[keep]
+        return (X @ A.T).astype(np.float32), col.astype(np.uint8)
 
 
 # ---------------------------------------------------------- offline runs ----
@@ -1154,23 +710,30 @@ def evaluate(traj, gt_path):
     return {"matched": len(est), "ate_rmse": float(np.sqrt(np.mean(err ** 2))), "path_len": float(length)}
 
 
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("recording")
     ap.add_argument("--cam", type=int, default=0)
     ap.add_argument("--calib")
     ap.add_argument("--hfov", type=float, default=75.0, help="guessed horizontal field of view without --calib")
+    ap.add_argument("--submap-size", type=int, default=SlamConfig.submap_size)
+    ap.add_argument("--max-loops", type=int, default=SlamConfig.max_loops, help="1, or 0 to turn loop closure off")
+    ap.add_argument("--gpu", type=int, default=0, help="CUDA device index")
+    ap.add_argument("--viser-port", type=int, default=0,
+                    help="show VGGT-SLAM's dense 3D viewer on this port, and keep it open at the end")
     ap.add_argument("--no-imu", action="store_true")
-    ap.add_argument("--save", help="write the trajectory to this CSV")
+    ap.add_argument("--save", help="write the keyframe trajectory to this CSV")
     args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
     frames, imu, hello = load_recording(args.recording, args.cam)
     cam = camera_for(hello, args.cam, args.calib, args.hfov)
-    slam = Slam(cam, SlamConfig(use_imu=not args.no_imu))
-    print(f"{len(frames)} frames, {len(imu)} IMU samples, K=\n{cam.K.round(1)}")
+    slam = Slam(cam, SlamConfig(submap_size=args.submap_size, max_loops=args.max_loops, gpu=args.gpu,
+                                viser_port=args.viser_port, use_imu=not args.no_imu, blocking=True))
+    print(f"{len(frames)} frames, {len(imu)} IMU samples")
     j = 0
-    tracked = 0
-    total_ms = 0.0
+    t_start = time.perf_counter()
     for n, (ts, path) in enumerate(frames):
         while j < len(imu) and imu[j][0] <= ts + 0.05:
             slam.add_imu(*imu[j])
@@ -1178,24 +741,27 @@ def main():
         img = cv2.imread(path)
         if img is None:
             continue
+        version = slam.map_version
         slam.process(img, ts)
-        total_ms += slam.last_ms
-        if slam.state == "TRACKING":
-            tracked += 1
-        if n % 25 == 0 or n == len(frames) - 1:
+        if slam.map_version != version or n % 50 == 0:
             s = slam.snapshot()
-            print(f"[{n:4d}] {s['state']:8s} kf={s['keyframes']:3d} pts={s['points']:5d} "
-                  f"inl={s['inliers']:3d} {slam.last_ms:6.1f} ms resets={s['resets']} imu={s['imu']}")
+            print(f"[{n:4d}] {s['state']:8s} kf={s['keyframes']:3d} queued={s['queued']:2d} "
+                  f"submaps={s['submaps']:2d} loops={s['loops']} pts={s['points']:8d} "
+                  f"submap {s['submap_s']:5.2f} s  resets={s['resets']} imu={s['imu']}")
+    slam.flush()
+    elapsed = time.perf_counter() - t_start
     segments = slam.segments + [slam.traj]
     all_traj = [p for seg in segments for p in seg]
-    print(f"tracked {tracked}/{len(frames)} frames, {total_ms / max(len(frames), 1):.1f} ms/frame avg, "
-          f"{slam.resets} resets")
+    span = frames[-1][0] - frames[0][0] if len(frames) > 1 else 0.0
+    print(f"{len(all_traj)} keyframes from {len(frames)} frames in {slam.n_submaps} submaps, "
+          f"{slam.n_loops} loop closures, {slam.resets} resets; "
+          f"processed {span:.1f} s of recording in {elapsed:.1f} s")
     gt = os.path.join(args.recording, "ground_truth.csv")
     if os.path.exists(gt) and args.cam == 0:
         for i, seg in enumerate(segments):
             r = evaluate(seg, gt)
             if r:
-                print(f"map {i}: {r['matched']} poses over {r['path_len']:.2f} m, "
+                print(f"map {i}: {r['matched']} keyframes over {r['path_len']:.2f} m, "
                       f"error after scale alignment: {r['ate_rmse']:.3f} m RMS")
     if args.save:
         with open(args.save, "w", newline="") as f:
@@ -1203,6 +769,13 @@ def main():
             w.writerow(["t", "x", "y", "z", "qw", "qx", "qy", "qz"])
             for t, C, Rwc in all_traj:
                 w.writerow([f"{t:.3f}", *C.round(5), *rot_to_quat(Rwc).round(6)])
+    if args.viser_port:
+        print(f"dense map at http://localhost:{args.viser_port}; Ctrl-C to quit")
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":
