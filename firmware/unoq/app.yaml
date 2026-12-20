@@ -1,0 +1,5 @@
+name: Gladiolus
+description: Streams two USB cameras plus pose and audio from a Nano ESP32 over Bluetooth.
+icon: 🐱
+ports: []
+bricks: []

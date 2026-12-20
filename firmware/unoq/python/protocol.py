@@ -15,14 +15,15 @@ from dataclasses import dataclass
 
 # --------------------------------------------------------------------------
 # Message types (same ids on both links for pose/audio).
-POSE = 0x01    # payload: t_us:u32, yaw,pitch,roll:f32 deg, ax,ay,az:f32 m/s^2
+POSE = 0x01    # payload: t_us:u32, yaw,pitch,roll:f32 deg, ax,ay,az:f32 m/s^2,
+               #          qw,qx,qy,qz:f32, gx,gy,gz:f32 rad/s, accuracy:f32 rad
 AUDIO = 0x02   # payload: t_us:u32, frame_idx:u32, rate:u16, ch:u8, pad:u8, int16[]
 IMAGE = 0x10   # payload: cam:u8, width:u16, height:u16, jpeg bytes
 HELLO = 0x20   # payload: UTF-8 JSON with stream config
 
 NAMES = {POSE: "pose", AUDIO: "audio", IMAGE: "image", HELLO: "hello"}
 
-POSE_FMT = struct.Struct("<I6f")
+POSE_FMT = struct.Struct("<I14f")
 AUDIO_HDR = struct.Struct("<IIHBx")
 IMAGE_HDR = struct.Struct("<BHH")
 
@@ -36,6 +37,14 @@ class Pose:
     ax: float
     ay: float
     az: float
+    qw: float
+    qx: float
+    qy: float
+    qz: float
+    gx: float
+    gy: float
+    gz: float
+    accuracy: float
 
 
 @dataclass
@@ -131,7 +140,7 @@ class NanoParser:
 #   magic "GL" | version:u8 | type:u8 | seq:u32 | t_host:f64 | len:u32
 #   payload[len] | crc32:u32 (zlib, over header+payload)
 MAGIC = b"GL"
-VERSION = 1
+VERSION = 2  # 2: POSE gained quaternion, gyro and accuracy
 MSG_HDR = struct.Struct("<2sBBIdI")
 MAX_PAYLOAD = 8 * 1024 * 1024
 

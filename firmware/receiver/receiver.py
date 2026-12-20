@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import json
 import logging
 import os
@@ -21,12 +22,28 @@ import wave
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "unoq", "python"))
 import protocol  # noqa: E402  (shared with the UNO Q app)
 
+POSE_FIELDS = [f.name for f in dataclasses.fields(protocol.Pose)]  # t_us, yaw, ...
+
 log = logging.getLogger("receiver")
+
+
+CONNECT_TIMEOUT_S = 20
 
 
 def connect_rfcomm(address: str, channel: int) -> socket.socket:
     sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
-    sock.connect((address, channel))
+    sock.settimeout(CONNECT_TIMEOUT_S)  # without this a silent board blocks forever
+    try:
+        sock.connect((address, channel))
+    except socket.timeout:
+        sock.close()
+        raise ConnectionError(
+            f"no answer from {address} channel {channel} within {CONNECT_TIMEOUT_S} s: "
+            "is main.py running on the UNO Q, and is this PC trusted there?") from None
+    except BaseException:
+        sock.close()
+        raise
+    sock.settimeout(None)  # the stream itself blocks normally
     return sock
 
 
@@ -67,7 +84,7 @@ class Recorder:
         os.makedirs(self.dir, exist_ok=True)
         self.pose_f = open(os.path.join(self.dir, "pose.csv"), "w", newline="")
         self.pose_w = csv.writer(self.pose_f)
-        self.pose_w.writerow(["t_host", "t_nano_us", "yaw", "pitch", "roll", "ax", "ay", "az"])
+        self.pose_w.writerow(["t_host", "t_nano_us", *POSE_FIELDS[1:]])
         self.wav = None
         self.next_frame = None
         self.counts = {}
@@ -84,7 +101,7 @@ class Recorder:
             with open(os.path.join(self.dir, "hello.json"), "w") as f:
                 json.dump(obj, f, indent=2)
         elif kind == "pose":
-            self.pose_w.writerow([f"{t_host:.6f}", obj.t_us, obj.yaw, obj.pitch, obj.roll, obj.ax, obj.ay, obj.az])
+            self.pose_w.writerow([f"{t_host:.6f}", *(getattr(obj, k) for k in POSE_FIELDS)])
         elif kind == "audio":
             self._audio(obj)
         elif kind == "image":

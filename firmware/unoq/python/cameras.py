@@ -13,10 +13,14 @@ log = logging.getLogger("camera")
 class Camera(threading.Thread):
     """Background thread: calls on_frame(cam_id, width, height, jpeg) at up to `fps`."""
 
-    def __init__(self, cam_cfg: dict, capture_size, output_size, jpeg_quality: int, fps: float, on_frame):
+    def __init__(self, cam_cfg: dict, capture_size, output_size, jpeg_quality: int, fps: float, on_frame,
+                 capture_fps: float = 15, capture_fourcc: str = "MJPG"):
         super().__init__(daemon=True, name=f"cam{cam_cfg['id']}")
         self.cfg = cam_cfg
         self.capture_size = tuple(capture_size)
+        self.capture_fps = capture_fps
+        self.fourcc = cv2.VideoWriter_fourcc(*capture_fourcc)
+        self.wanted = f"{capture_fourcc} {capture_size[0]}x{capture_size[1]} @ {capture_fps:g} fps"
         self.output_size = tuple(output_size)
         self.encode_params = [cv2.IMWRITE_JPEG_QUALITY, int(jpeg_quality)]
         self.period = 1.0 / fps
@@ -28,11 +32,24 @@ class Camera(threading.Thread):
         cap = cv2.VideoCapture(self.cfg["device"], cv2.CAP_V4L2)
         if not cap.isOpened():
             return None
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        # Two cameras share one USB hub, and each reserves USB bandwidth when it
+        # starts streaming. MJPG at a low capture rate keeps that reservation
+        # small; uncompressed YUYV at 30 fps would leave no room for the second.
+        cap.set(cv2.CAP_PROP_FOURCC, self.fourcc)
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.capture_size[0])
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.capture_size[1])
+        cap.set(cv2.CAP_PROP_FPS, self.capture_fps)
+        cap.set(cv2.CAP_PROP_FOURCC, self.fourcc)  # some drivers reset it on resize
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # always grab the freshest frame
         return cap
+
+    @staticmethod
+    def describe(cap) -> str:
+        """The format the driver actually agreed to, e.g. 'MJPG 640x480 @ 15 fps'."""
+        code = int(cap.get(cv2.CAP_PROP_FOURCC))
+        fourcc = "".join(chr((code >> 8 * i) & 0xFF) for i in range(4)).strip("\0") or "?"
+        w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        return f"{fourcc} {w}x{h} @ {cap.get(cv2.CAP_PROP_FPS):g} fps"
 
     def process(self, frame):
         frame = cv2.resize(frame, self.output_size, interpolation=cv2.INTER_AREA)
@@ -54,13 +71,24 @@ class Camera(threading.Thread):
                 log.warning("camera %s not available, retrying", name)
                 time.sleep(2)
                 continue
-            log.info("camera %s opened", name)
+            got = self.describe(cap)
+            log.info("camera %s opened: %s", name, got)
+            if got != self.wanted:
+                log.warning("camera %s ignored the requested mode (%s): pick one it lists in "
+                            "`v4l2-ctl -d <device> --list-formats-ext`", name, self.wanted)
             next_t = time.monotonic()
+            got_frame = False
             while not self.stop_event.is_set():
                 ok = cap.grab()  # keep draining so frames are fresh
                 if not ok:
-                    log.warning("camera %s read failed", name)
+                    if got_frame:
+                        log.warning("camera %s read failed", name)
+                    else:
+                        log.warning("camera %s opened but gave no frame; usually not enough USB "
+                                    "bandwidth for both cameras (try a lower capture_fps or "
+                                    "capture_size, or check `dmesg | tail`)", name)
                     break
+                got_frame = True
                 now = time.monotonic()
                 if now < next_t:
                     continue

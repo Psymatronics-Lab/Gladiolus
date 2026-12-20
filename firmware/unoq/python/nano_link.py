@@ -1,4 +1,4 @@
-"""Reads pose and audio packets from the Nano 33 BLE over USB serial."""
+"""Reads pose and audio packets from the Nano ESP32 over USB serial."""
 from __future__ import annotations
 
 import logging
@@ -13,12 +13,12 @@ import protocol
 log = logging.getLogger("nano")
 
 ARDUINO_VID = 0x2341
-NANO33BLE_PIDS = {0x805A, 0x005A}
+NANO_ESP32_PIDS = {0x0070}
 
 
 def find_nano_port() -> str | None:
     for p in list_ports.comports():
-        if p.vid == ARDUINO_VID and (p.pid in NANO33BLE_PIDS or "Nano 33 BLE" in (p.product or "")):
+        if p.vid == ARDUINO_VID and (p.pid in NANO_ESP32_PIDS or "Nano ESP32" in (p.product or "")):
             return p.device
     return None
 

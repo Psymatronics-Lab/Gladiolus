@@ -6,6 +6,7 @@ Cameras (USB UVC: JPEG frames) ---/
 
 Run inside Arduino App Lab, or directly: `python3 main.py`.
 """
+import collections
 import logging
 import time
 
@@ -19,14 +20,20 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname
 log = logging.getLogger("main")
 
 
+STATUS_PERIOD_S = 10
+counts = collections.Counter()  # messages received per stream since the last status line
+
+
 def build():
     outbox = Outbox()
 
     def on_nano(ptype, payload):
         if ptype in (protocol.POSE, protocol.AUDIO):
+            counts[protocol.NAMES[ptype]] += 1
             outbox.put_stream(ptype, payload)  # forwarded verbatim
 
     def on_frame(cam, w, h, jpeg):
+        counts[f"cam{cam}"] += 1
         outbox.put_image(cam, protocol.encode_image(cam, w, h, jpeg))
 
     hello = {
@@ -39,7 +46,8 @@ def build():
         BtServer(outbox, CONFIG["rfcomm_channel"], hello),
         NanoLink(on_nano, CONFIG["nano_port"]),
         *[
-            Camera(c, CONFIG["capture_size"], CONFIG["output_size"], CONFIG["jpeg_quality"], CONFIG["fps"], on_frame)
+            Camera(c, CONFIG["capture_size"], CONFIG["output_size"], CONFIG["jpeg_quality"], CONFIG["fps"], on_frame,
+                   CONFIG.get("capture_fps", 15), CONFIG.get("capture_fourcc", "MJPG"))
             for c in CONFIG["cameras"]
         ],
     ]
@@ -51,9 +59,19 @@ def main():
     for w in workers:
         w.start()
 
+    bt = workers[0]
+    expected = ["pose", "audio"] + [f"cam{c['id']}" for c in CONFIG["cameras"]]
+
     def status():
-        time.sleep(10)
-        log.info("backlog=%d images_dropped=%d", len(outbox.stream), outbox.dropped_images)
+        time.sleep(STATUS_PERIOD_S)
+        snap = {k: counts.pop(k, 0) for k in expected}
+        rates = " ".join(f"{k}={v / STATUS_PERIOD_S:.1f}/s" for k, v in snap.items())
+        log.info("%s | receiver=%s backlog=%d images_dropped=%d", rates,
+                 "connected" if bt.connected.is_set() else "waiting",
+                 len(outbox.stream), outbox.dropped_images)
+        silent = [k for k, v in snap.items() if v == 0]
+        if silent:
+            log.warning("no data from: %s", ", ".join(silent))
 
     try:
         from arduino.app_utils import App  # present when launched by App Lab
@@ -71,6 +89,11 @@ def main():
     finally:
         for w in workers:
             w.stop()
+        # Let camera threads leave OpenCV before the interpreter exits;
+        # otherwise Ctrl-C ends in "terminate called ... Aborted".
+        for w in workers:
+            if isinstance(w, Camera):
+                w.join(timeout=2)
 
 
 if __name__ == "__main__":
