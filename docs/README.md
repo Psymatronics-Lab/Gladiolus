@@ -19,10 +19,11 @@ The ear motors are not handled yet. The cameras are assumed to face forward with
 
 ## 1. Nano ESP32
 
-* Board package: **Arduino ESP32 Boards**, board **Arduino Nano ESP32** (Espressif's `esp32` 3.x package also works). Library: **Adafruit BNO08x**; install its dependencies when asked.
-* **BNO085 in UART (SHTP) mode:** PS0 = LOW, PS1 = HIGH. Wire BNO SDA (its TX) → Nano D0 (RX) and BNO SCL (its RX) → Nano D1 (TX). The link runs at 3 Mbaud, so keep the wires short. Optionally wire BNO RST → D2 and set `BNO_RESET_PIN = D2` for a clean sensor reset at start-up.
-  * One POSE packet goes out per orientation report, at 100 Hz by default (`POSE_INTERVAL_US`; up to 400 Hz). It carries yaw/pitch/roll, the quaternion, accelerometer (with gravity), calibrated gyro, and a heading-accuracy estimate.
-  * `USE_MAGNETOMETER 0` (default) uses the Game Rotation Vector: smooth, with yaw relative to start-up. Set it to 1 for an absolute compass heading, which nearby magnets and motors can disturb.
+* Board package: **Arduino ESP32 Boards**, board **Arduino Nano ESP32** (Espressif's `esp32` 3.x package also works). Library: **Adafruit BNO08x** (only for `IMU_MODE_SHTP`); install its dependencies when asked.
+* **BNO085 over UART:** wire BNO SDA (its TX) → Nano D0 (RX) and BNO SCL (its RX) → Nano D1 (TX). `IMU_MODE` at the top of the sketch must match the sensor's mode pins. The sensor reads them only at power-up, so power-cycle it after changing them.
+  * `IMU_MODE_RVC` (default): P0 = HIGH, P1 = LOW. 115200 baud, 100 Hz, yaw/pitch/roll and acceleration. Simple and robust. The quaternion is computed from the angles; gyro and accuracy are sent as NaN.
+  * `IMU_MODE_SHTP`: P0 = LOW, P1 = HIGH. Full protocol at 3 Mbaud through the **Adafruit BNO08x** library. Adds the sensor's own quaternion, calibrated gyro and a heading-accuracy estimate, at up to 400 Hz (`POSE_INTERVAL_US`). Keep the wires short. Not yet confirmed on this hardware: the breakout's SDA/SCL level shifters and 10 kΩ pull-ups may be too slow for 3 Mbaud. `USE_MAGNETOMETER 0` uses the Game Rotation Vector (yaw relative to start-up); 1 gives an absolute compass heading, which nearby magnets and motors can disturb.
+  * Both modes send the same POSE packet, so nothing else changes.
 * **Microphones:** BCLK → D8, DOUT → D6, LRCL → D4. Tie the left mic's SEL to GND and the right mic's SEL to 3V3. The sketch sets these as raw GPIO numbers (17, 9, 7), because the ESP-IDF I2S driver does not use Arduino pin numbers.
 * Audio leaves the Nano as 16-bit stereo at 16 kHz: the I2S samples at 32 kHz with 64 BCLK per frame, as the ICS-43434 datasheet asks, and the firmware decimates by 2.
 * If left and right are swapped in `audio.wav`, set `SWAP_CHANNELS` to 1 in the sketch.
@@ -53,12 +54,81 @@ python3 main.py                # or launch the app from Arduino App Lab
 
 ## 3. Receiver
 
+All receiver tools are in `firmware/receiver/`. Set them up once with uv, from the repo root:
+
 ```bash
-pip install opencv-python numpy        # only needed for --show
-python receiver/receiver.py AA:BB:CC:DD:EE:FF --out recordings --show
+uv venv
+uv pip install -r firmware/receiver/requirements.txt
 ```
 
-This works on Linux and Windows using Python's built-in Bluetooth sockets; macOS is not supported. Each connection is saved to `recordings/<timestamp>/`. If audio packets are dropped, the receiver fills the gaps with silence so the audio stays aligned. To feed data into the downstream stack, iterate `Receiver(sock).messages()`.
+This works on Linux and Windows using Python's built-in Bluetooth sockets; macOS is not supported.
+
+### Live view (web page)
+
+```bash
+uv run firmware/receiver/live.py AA:BB:CC:DD:EE:FF                     # live from the UNO Q
+uv run firmware/receiver/live.py AA:BB:CC:DD:EE:FF --record recordings # live, and record too
+uv run firmware/receiver/live.py --replay recordings/<dir> --loop      # replay a recording
+```
+
+Then open http://localhost:8080. The page shows:
+
+* **Both camera streams.** The SLAM camera has its features drawn on top: green dots are tracked map points, yellow dots are unmatched features.
+* **Live audio.** Playback is off until you press Play (browsers require a click). Audio is only sent to the page while it plays.
+* **The headset pose from the IMU,** as a 3D model. **Zero** shows the orientation relative to the moment you pressed it.
+* **The SLAM map:** coloured map points, the camera trajectory, keyframes, the current camera, and a constant-velocity forecast of the next second. Drag to orbit, shift-drag or right-drag to pan, scroll to zoom, double-click to reset the view.
+
+Options:
+
+* `--slam-cam 1` runs SLAM on the right camera instead.
+* `--no-slam` turns SLAM off.
+* `--calib calib.json` uses a camera calibration (see below).
+* `--hfov 75` sets the field-of-view guess used when there is no calibration.
+* `--port` changes the web port.
+
+### Recording only
+
+```bash
+uv run firmware/receiver/receiver.py AA:BB:CC:DD:EE:FF --out recordings --show
+```
+
+Each connection is saved to `recordings/<timestamp>/`. If audio packets are dropped, the receiver fills the gaps with silence so the audio stays aligned. To feed data into the downstream stack, iterate `Receiver(sock).messages()`.
+
+### SLAM
+
+`slam.py` is a monocular keyframe SLAM:
+
+* ORB features
+* two-view initialisation
+* PnP tracking against the whole map
+* triangulation between keyframes
+* local bundle adjustment
+
+It runs on one camera at 5 fps, at about 50–100 ms per frame.
+
+* **The IMU is optional.** After enough head turns, SLAM estimates the rotation between the IMU and the camera on its own; the page shows "IMU calibrated". From then on the IMU predicts rotation between frames, keeps tracking through fast turns, constrains rotation in bundle adjustment, and makes the map's "up" real up.
+* **Limits:**
+  * Monocular SLAM has no absolute scale: map units are arbitrary, and scale drifts.
+  * There is no loop closure.
+  * The map starts only after some sideways head movement; pure turning doesn't start it.
+  * On the synthetic test the drift is roughly 5–8% of the distance travelled.
+  * If tracking is lost for more than 5 s, the map is reset.
+* **Offline run with a report:** `uv run firmware/receiver/slam.py recordings/<dir> [--calib calib.json] [--no-imu]`.
+* **Synthetic test data:** `uv run firmware/receiver/synth.py recordings/synth` renders a textured room seen from a walking head. It writes ground truth, so `slam.py` also prints the trajectory error.
+
+### Camera calibration (recommended for SLAM)
+
+Without a calibration, SLAM guesses the lens from `--hfov` and the capture size. To calibrate instead:
+
+1. Print a checkerboard and measure one square.
+2. Record while moving the board in front of the camera: near and far, in every part of the image, tilted.
+3. Run:
+
+```bash
+uv run firmware/receiver/calibrate.py recordings/<dir> --cam 0 --board 9x6 --square 0.025
+```
+
+This writes `calib.json`. Pass it to the live view with `--calib calib.json`. Calibrate again if you change `output_size` on the UNO Q.
 
 ## Wire protocols
 

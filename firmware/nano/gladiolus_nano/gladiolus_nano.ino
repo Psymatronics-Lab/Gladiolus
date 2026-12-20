@@ -1,6 +1,6 @@
 // Gladiolus – Arduino Nano ESP32 sensor firmware
 //
-// Streams IMU pose (BNO085, full SHTP over UART) and stereo audio
+// Streams IMU pose (BNO085 over UART: RVC or full SHTP, see IMU_MODE) and stereo audio
 // (2x ICS-43434 I2S) to the Arduino UNO Q over USB serial, as binary framed packets.
 //
 // Wire format (little-endian), one packet:
@@ -9,24 +9,36 @@
 //
 //   type 0x01 POSE  : t_us:u32, yaw,pitch,roll:f32 (deg), ax,ay,az:f32 (m/s^2),
 //                     qw,qx,qy,qz:f32, gx,gy,gz:f32 (rad/s), accuracy:f32 (rad)
+//                     (in RVC mode gx,gy,gz and accuracy are NaN: RVC has no gyro output)
 //   type 0x02 AUDIO : t_us:u32 (first sample), frame_idx:u32, rate_hz:u16,
 //                     channels:u8, reserved:u8, then int16 interleaved L,R,...
 //
 // Hardware (Nano ESP32 pin -> ESP32-S3 GPIO):
-//   BNO085 : UART (SHTP) mode at 3 Mbaud: PS0 = LOW, PS1 = HIGH.
-//            BNO SDA (its TX) -> Nano RX0 (D0 = GPIO44)
+//   BNO085 : BNO SDA (its TX) -> Nano RX0 (D0 = GPIO44)
 //            BNO SCL (its RX) -> Nano TX0 (D1 = GPIO43)
-//            Optional: BNO RST -> D2, then set BNO_RESET_PIN below.
-//            Keep these wires short: 3 Mbaud does not like long jumpers.
+//            Mode pins (read only at power-up: power-cycle after changing):
+//              IMU_MODE_RVC  : P0 (PS0) = HIGH, P1 (PS1) = LOW. 115200 baud.
+//              IMU_MODE_SHTP : P0 (PS0) = LOW,  P1 (PS1) = HIGH. 3 Mbaud;
+//                              keep wires short. Optional: BNO RST -> D2,
+//                              then set BNO_RESET_PIN below.
 //   ICS-43434 x2 sharing one bus: BCLK=D8 (GPIO17), DOUT=D6 (GPIO9),
 //            LRCL=D4 (GPIO7). Left mic SEL=GND, right mic SEL=3V3.
 //
 // Board package: "Arduino ESP32 Boards" (board "Arduino Nano ESP32") or
 // Espressif's "esp32" package 3.x.
-// Library: "Adafruit BNO08x" (Library Manager; install its dependencies too).
+// Library (IMU_MODE_SHTP only): "Adafruit BNO08x" (Library Manager; install
+// its dependencies too). RVC mode needs no library.
+
+// ------------------------------------------------------------ IMU mode ----
+// Must match the BNO085's P0/P1 pins (see above).
+#define IMU_MODE_RVC  0  // yaw/pitch/roll + accel at 100 Hz; simple and robust
+#define IMU_MODE_SHTP 1  // adds quaternion, gyro, accuracy; up to 400 Hz
+#define IMU_MODE IMU_MODE_RVC
 
 #include <Arduino.h>
+#if IMU_MODE == IMU_MODE_SHTP
 #include <Adafruit_BNO08x.h>
+#endif
 #include <esp_idf_version.h>
 #if ESP_IDF_VERSION_MAJOR >= 5
 #include <driver/i2s_std.h>
@@ -40,7 +52,7 @@ static const int GPIO_MIC_BCLK = 17;  // D8
 static const int GPIO_MIC_DOUT = 9;   // D6
 static const int GPIO_MIC_LRCL = 7;   // D4
 
-static const uint32_t IMU_BAUD         = 3000000;  // fixed by BNO08x UART (SHTP)
+// SHTP-mode settings (ignored in RVC mode, which is fixed at 115200 baud, 100 Hz):
 static const int      BNO_RESET_PIN    = -1;       // e.g. D2 if RST is wired, else -1
 static const uint32_t POSE_INTERVAL_US = 10000;    // 100 Hz; the BNO085 allows up to 400 Hz
 // 0: Game Rotation Vector (gyro + accel; smooth, yaw relative to start-up,
@@ -92,21 +104,94 @@ static void sendPacket(uint8_t type, const uint8_t* payload, uint16_t len) {
   xSemaphoreGive(txLock);
 }
 
-// ----------------------------------------------------------- IMU (SHTP) ----
+// ------------------------------------------------------------------ IMU ----
+// Serial0 is the hardware UART on D0/D1. (Serial is USB; Serial1 defaults to
+// GPIO17/18, which would collide with the mic BCLK on D8.)
+// Both modes send the same POSE packet, so the UNO Q and receiver don't care
+// which one is in use.
+struct __attribute__((packed)) PosePayload {
+  uint32_t t_us;
+  float yaw, pitch, roll;  // deg (Z-Y-X order)
+  float ax, ay, az;        // m/s^2, includes gravity
+  float qw, qx, qy, qz;    // orientation quaternion
+  float gx, gy, gz;        // rad/s, calibrated (NaN in RVC mode)
+  float accuracy;          // rad, heading accuracy (0 without magnetometer, NaN in RVC mode)
+};
+
+static bool imuOk = false;
+
+#if IMU_MODE == IMU_MODE_RVC
+// RVC frame (19 bytes): AA AA | idx | yaw pitch roll ax ay az (int16 LE) |
+//                       3 reserved | checksum (sum of bytes 2..17)
+static const uint32_t IMU_BAUD = 115200;  // fixed by UART-RVC
+static uint8_t rvcBuf[19];
+static uint8_t rvcLen = 0;
+static uint32_t lastRvcMs = 0;
+static bool rvcWarned = false;
+
+static int16_t rd16(const uint8_t* p) { return (int16_t)(p[0] | (p[1] << 8)); }
+
+static bool startImu() {
+  Serial0.setRxBufferSize(1024);
+  Serial0.begin(IMU_BAUD);  // default pins: RX = D0 (GPIO44), TX = D1 (GPIO43)
+  lastRvcMs = millis();
+  return true;  // RVC only talks, so there is nothing to handshake with
+}
+
+static void sendRvcPose() {
+  const float D2R = 0.0174532925f, G = 9.80665f / 1000.0f;  // mg -> m/s^2
+  PosePayload p;
+  p.t_us = micros();
+  p.yaw = rd16(rvcBuf + 3) * 0.01f;
+  p.pitch = rd16(rvcBuf + 5) * 0.01f;
+  p.roll = rd16(rvcBuf + 7) * 0.01f;
+  p.ax = rd16(rvcBuf + 9) * G;
+  p.ay = rd16(rvcBuf + 11) * G;
+  p.az = rd16(rvcBuf + 13) * G;
+  // Quaternion from Z-Y-X Euler angles, so both modes fill the same fields.
+  const float cy = cosf(p.yaw * D2R / 2), sy = sinf(p.yaw * D2R / 2);
+  const float cp = cosf(p.pitch * D2R / 2), sp = sinf(p.pitch * D2R / 2);
+  const float cr = cosf(p.roll * D2R / 2), sr = sinf(p.roll * D2R / 2);
+  p.qw = cr * cp * cy + sr * sp * sy;
+  p.qx = sr * cp * cy - cr * sp * sy;
+  p.qy = cr * sp * cy + sr * cp * sy;
+  p.qz = cr * cp * sy - sr * sp * cy;
+  p.gx = p.gy = p.gz = NAN;
+  p.accuracy = NAN;
+  sendPacket(PKT_POSE, (const uint8_t*)&p, sizeof p);
+}
+
+static void pollImu() {
+  while (Serial0.available()) {
+    uint8_t b = Serial0.read();
+    if (rvcLen < 2) {  // hunt for AA AA header
+      rvcLen = (b == 0xAA) ? rvcLen + 1 : 0;
+      rvcBuf[0] = rvcBuf[1] = 0xAA;
+      continue;
+    }
+    rvcBuf[rvcLen++] = b;
+    if (rvcLen < sizeof rvcBuf) continue;
+    rvcLen = 0;
+
+    uint8_t sum = 0;
+    for (int i = 2; i < 18; i++) sum += rvcBuf[i];
+    if (sum != rvcBuf[18]) continue;
+
+    lastRvcMs = millis();
+    rvcWarned = false;
+    sendRvcPose();
+  }
+  if (!rvcWarned && millis() - lastRvcMs > 2000) {
+    log_e("BNO085: no RVC data for 2 s: check P0 = HIGH, P1 = LOW, BNO SDA -> D0, and power-cycle");
+    rvcWarned = true;
+  }
+}
+
+#else  // IMU_MODE_SHTP
 // The BNO085 sends orientation, accelerometer and gyro as separate reports.
 // The latest accel and gyro are kept, and one POSE packet goes out per
 // orientation report.
-//
-// Serial0 is the hardware UART on D0/D1. (Serial is USB; Serial1 defaults to
-// GPIO17/18, which would collide with the mic BCLK on D8.)
-struct __attribute__((packed)) PosePayload {
-  uint32_t t_us;
-  float yaw, pitch, roll;  // deg, from the quaternion (Z-Y-X order)
-  float ax, ay, az;        // m/s^2, includes gravity
-  float qw, qx, qy, qz;    // orientation quaternion
-  float gx, gy, gz;        // rad/s, calibrated
-  float accuracy;          // rad, heading accuracy estimate (0 without magnetometer)
-};
+static const uint32_t IMU_BAUD = 3000000;  // fixed by BNO08x UART (SHTP)
 
 #if USE_MAGNETOMETER
 static const sh2_SensorId_t ORIENTATION_REPORT = SH2_ROTATION_VECTOR;
@@ -115,7 +200,6 @@ static const sh2_SensorId_t ORIENTATION_REPORT = SH2_GAME_ROTATION_VECTOR;
 #endif
 
 static Adafruit_BNO08x bno(BNO_RESET_PIN);
-static bool imuOk = false;
 static float lastAccel[3] = {0, 0, 0};
 static float lastGyro[3] = {0, 0, 0};
 
@@ -136,7 +220,7 @@ static bool startImu() {
     }
     delay(200);
   }
-  log_e("BNO085 not found: check PS0/PS1 and the D0/D1 wiring");
+  log_e("BNO085 not found: check P0 = LOW, P1 = HIGH, the D0/D1 wiring, and power-cycle");
   return false;
 }
 
@@ -180,6 +264,7 @@ static void pollImu() {
     }
   }
 }
+#endif  // IMU_MODE
 
 // ------------------------------------------------------------ Mics (I2S) ----
 // The ESP32-S3 I2S master runs 32-bit slots, i.e. 64 BCLK per stereo frame,

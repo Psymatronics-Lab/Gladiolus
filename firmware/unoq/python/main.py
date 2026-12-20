@@ -40,6 +40,7 @@ def build():
         "app": "gladiolus",
         "cameras": CONFIG["cameras"],
         "output_size": CONFIG["output_size"],
+        "capture_size": CONFIG["capture_size"],  # lets SLAM work out the pixel aspect ratio
         "fps": CONFIG["fps"],
     }
     workers = [
