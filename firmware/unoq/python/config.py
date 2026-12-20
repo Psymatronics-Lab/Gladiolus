@@ -37,8 +37,12 @@ CONFIG = {
     "capture_size": [1280, 720],
     "capture_fps": 10,
     "output_size": [320, 240],    # sent over Bluetooth
-    "jpeg_quality": 70,
+    "jpeg_quality": 50,
     "fps": 5,                     # per camera, sent over Bluetooth
+
+    # Average the Nano's stereo microphones into one channel before sending:
+    # halves the audio's share of the Bluetooth link (62.5 -> 31 KB/s).
+    "audio_mono": True,
 
     # Bluetooth RFCOMM server. The receiver connects to this channel.
     "rfcomm_channel": 1,

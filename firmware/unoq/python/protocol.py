@@ -73,6 +73,22 @@ def decode_audio(p: bytes) -> Audio:
     return Audio(t, idx, rate, ch, p[AUDIO_HDR.size:])
 
 
+def encode_audio(a: Audio) -> bytes:
+    return AUDIO_HDR.pack(a.t_us, a.frame_idx, a.rate_hz, a.channels) + a.pcm
+
+
+def downmix_audio(p: bytes) -> bytes:
+    """Averages the channels of an AUDIO payload into one (halves its size)."""
+    import numpy as np
+
+    a = decode_audio(p)
+    if a.channels <= 1:
+        return p
+    x = np.frombuffer(a.pcm, "<i2").reshape(-1, a.channels).astype(np.int32)
+    mono = (x.sum(axis=1) // a.channels).astype("<i2").tobytes()
+    return encode_audio(Audio(a.t_us, a.frame_idx, a.rate_hz, 1, mono))
+
+
 def encode_image(cam: int, width: int, height: int, jpeg: bytes) -> bytes:
     return IMAGE_HDR.pack(cam, width, height) + jpeg
 

@@ -30,7 +30,9 @@ def build():
     def on_nano(ptype, payload):
         if ptype in (protocol.POSE, protocol.AUDIO):
             counts[protocol.NAMES[ptype]] += 1
-            outbox.put_stream(ptype, payload)  # forwarded verbatim
+            if ptype == protocol.AUDIO and CONFIG.get("audio_mono"):
+                payload = protocol.downmix_audio(payload)
+            outbox.put_stream(ptype, payload)  # otherwise forwarded verbatim
 
     def on_frame(cam, w, h, jpeg):
         counts[f"cam{cam}"] += 1
@@ -67,9 +69,11 @@ def main():
         time.sleep(STATUS_PERIOD_S)
         snap = {k: counts.pop(k, 0) for k in expected}
         rates = " ".join(f"{k}={v / STATUS_PERIOD_S:.1f}/s" for k, v in snap.items())
-        log.info("%s | receiver=%s backlog=%d images_dropped=%d", rates,
-                 "connected" if bt.connected.is_set() else "waiting",
-                 len(outbox.stream), outbox.dropped_images)
+        img_drop, audio_drop, pose_drop, sent, writes = outbox.take_stats()
+        p = STATUS_PERIOD_S
+        log.info("%s | receiver=%s sent=%.1fKB/s in %.1f writes/s backlog=%d dropped/s: images=%.1f audio=%.1f "
+                 "pose=%.1f", rates, "connected" if bt.connected.is_set() else "waiting", sent / 1024 / p,
+                 writes / p, len(outbox.stream), img_drop / p, audio_drop / p, pose_drop / p)
         silent = [k for k, v in snap.items() if v == 0]
         if silent:
             log.warning("no data from: %s", ", ".join(silent))

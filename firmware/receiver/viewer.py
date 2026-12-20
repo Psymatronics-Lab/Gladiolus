@@ -131,8 +131,13 @@ def bluetooth_source(address, channel, stream: Stream, record_dir, stop: threadi
             sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
             with sock:
                 stream.sock = sock
-                sock.settimeout(10)  # connect, and later: no data for 10 s means the link is dead
+                sock.settimeout(10)  # for connecting only
                 sock.connect((address, channel))
+                # Once connected, wait for data however long it takes: a stall
+                # is not a reason to drop the link, and reconnecting makes
+                # Windows reconnect the board's audio profiles too. If the link
+                # really goes, the Bluetooth stack ends the connection itself.
+                sock.settimeout(None)
                 stream.link = "connected"
                 log.info("connected to %s", address)
                 if record_dir:

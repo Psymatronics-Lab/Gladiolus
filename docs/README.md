@@ -41,8 +41,50 @@ ls -l /dev/v4l/by-path/        # put the two camera paths in config.py (by-id ca
 python3 main.py                # or launch the app from Arduino App Lab
 ```
 
-* **`config.py`:** camera devices, per-camera `roll_deg` tilt correction, resolution, fps and JPEG quality. You can also override any setting with a JSON file: `GLADIOLUS_CONFIG=my.json`.
-* **Bandwidth:** Bluetooth Classic gives roughly 150–250 KB/s in practice. Audio uses about 64 KB/s and pose about 8 KB/s. The defaults (two cameras at 320×240, 5 fps, quality 70) fit in what remains. Pose and audio are always sent first. If the link falls behind, only the newest frame per camera is kept, so video drops frames instead of building up latency.
+* **`config.py`:** camera devices, per-camera `roll_deg` tilt correction, resolution, fps, JPEG quality and `audio_mono`. You can also override any setting with a JSON file: `GLADIOLUS_CONFIG=my.json`.
+* **Bandwidth:** the link has carried about 120 KB/s in practice, and it also manages only about 70 writes a second, however small each one is. The defaults need about 90 KB/s:
+  * audio averaged to mono on the UNO Q (`audio_mono`), about 31 KB/s instead of 62.5;
+  * pose at 100 Hz, about 8 KB/s;
+  * two cameras at 320×240, 5 fps, quality 50, about 50 KB/s.
+* **How the UNO Q sends:**
+  * Pose and audio go first.
+  * Messages waiting together go out in one write of up to 16 KB, so the 100 pose messages a second don't use up the write limit.
+  * Pose or audio that has waited more than 0.3 s is dropped, not sent late. A queue of old data would otherwise hold back every image.
+  * Only the newest frame per camera is kept, so when the link falls behind, video drops frames instead of building up latency.
+* **Status line:** every 10 s the UNO Q logs the rate of each input, then what actually went out:
+  ```
+  pose=100.1/s audio=62.5/s cam0=5.0/s cam1=5.0/s | receiver=connected sent=88.0KB/s in 30.0 writes/s backlog=0 dropped/s: images=0.0 audio=0.0 pose=0.0
+  ```
+  How to read it:
+  * **Healthy:** `sent` around 90 KB/s, `backlog` near 0, drops near 0.
+  * **Link too slow:** `sent` far below that, with drops.
+  * **Camera problem:** `cam0`/`cam1` below `fps`. Bluetooth isn't the cause.
+* **Turn off Bluetooth audio (one-time setup, before pairing).** By default the board advertises speaker, headset and media-control profiles. Windows then installs the board as headphones and a hands-free headset, and those connect again on every reconnect. Their traffic, especially a hands-free voice link, can starve the data link: it carries data for a second or two, then stalls. The app doesn't use any of these profiles. Turn them off in two places:
+  ```bash
+  # 1. bluetoothd: no A2DP, AVRCP or SIM Access. Check the bluetoothd path with: systemctl cat bluetooth | grep ExecStart
+  sudo mkdir -p /etc/systemd/system/bluetooth.service.d
+  sudo tee /etc/systemd/system/bluetooth.service.d/no-audio.conf <<'EOF'
+  [Service]
+  ExecStart=
+  ExecStart=/usr/libexec/bluetooth/bluetoothd --noplugin=a2dp,avrcp,sap
+  EOF
+  sudo systemctl daemon-reload && sudo systemctl restart bluetooth
+
+  # 2. WirePlumber 0.5 (as the arduino user, no sudo): no Hands-Free/Headset profiles
+  mkdir -p ~/.config/wireplumber/wireplumber.conf.d
+  cat > ~/.config/wireplumber/wireplumber.conf.d/80-no-bluetooth.conf <<'EOF'
+  wireplumber.profiles = {
+    main = {
+      monitor.bluez = disabled
+      monitor.bluez-midi = disabled
+    }
+  }
+  EOF
+  systemctl --user restart wireplumber
+
+  bluetoothctl show | grep UUID   # no Audio Sink/Source, Handsfree, Headset, A/V Remote Control or SIM Access
+  ```
+  Restart `main.py` afterwards, because restarting Bluetooth closes its channel. If the board was already paired, remove it on the PC and pair again: Windows only reads the list of services when pairing. Unticking the services in Windows doesn't last, because they come back whenever Windows pairs with the board again.
 * **Bluetooth pairing (one time):** run `bluetoothctl`, then `power on`, `discoverable on`, `pairable on`. Pair from the receiver PC. Run `bluetoothctl show` to get the UNO Q's MAC address.
 * **Two cameras on one USB hub (one-time setup):** a UVC camera reserves USB bandwidth when it starts streaming. In MJPG these cameras reserve nearly the whole hub, so the second one is refused. The config therefore captures YUYV 1280×720 at 10 fps (5 fps is then sent per camera), and the `uvcvideo` driver needs the `quirks=0x80` option (FIX_BANDWIDTH) so that it reserves only what each stream needs. Don't lower `capture_fps` to 5: the cameras send each frame in a burst, the smaller 5 fps reservation can't hold it, and frames arrive mostly empty (green, with only the top line of pixels):
   ```bash
@@ -84,7 +126,10 @@ uv run firmware/receiver/viewer.py --replay recordings/<dir> --loop        # rep
 * **Keys:** M mute, + / - volume, S save a PNG snapshot of both cameras, Q or Esc quit.
 * **Under each camera:** frames per second received against the rate the UNO Q sends (green when they match), the frame count, and how often the gap between frames was more than twice the expected one.
 * **Bottom bar:** link state and throughput, left/right audio levels, the audio buffer and any audio lost on the way, and the IMU's yaw, pitch and roll.
-* **Finding dropped frames:** if the viewer also shows fewer frames than the UNO Q's `fps`, they are lost before this PC. When Bluetooth falls behind, the UNO Q keeps only the newest frame per camera; its log reports `images_dropped` every 10 s. Lower `fps`, `output_size` or `jpeg_quality` in its `config.py` to fit the link.
+* **Finding dropped frames:** if the viewer shows fewer frames than the UNO Q's `fps`, they were lost before reaching this PC. Read the UNO Q's status line (see UNO Q above):
+  * `dropped/s: images` above 0 with low `sent`: Bluetooth is falling behind. Check that the board's Bluetooth audio is off, then lower `fps`, `output_size` or `jpeg_quality` in `config.py`.
+  * `cam0`/`cam1` below `fps`: the cameras are delivering fewer frames.
+* **Stalls:** once connected, the viewer keeps the link open through a stall instead of reconnecting; the camera labels show "no frame for … s" meanwhile. If the data link connects but then stalls every time, the board's Bluetooth audio profiles are probably still on (see UNO Q above).
 * `--scale 3` makes the window bigger; `--no-audio` turns playback off.
 
 ### Live view (web page)
@@ -162,5 +207,6 @@ Both links are defined in `unoq/python/protocol.py`, which the receiver imports.
   * POSE (0x01) payload: `t_us, yaw, pitch, roll [deg], ax, ay, az [m/s²], qw, qx, qy, qz, gx, gy, gz [rad/s], accuracy [rad]`.
   * AUDIO (0x02) payload: `t_us, frame_idx, rate, channels, int16 PCM`.
 * **UNO Q → receiver:** `"GL" | ver=2 | type | seq u32 | t_host f64 | len u32 | payload | crc32`.
-  * Message types: HELLO (JSON config), POSE and AUDIO (Nano payloads passed through unchanged), IMAGE (`cam u8, w u16, h u16, JPEG`).
+  * Message types: HELLO (JSON config), POSE and AUDIO (Nano payloads passed through unchanged, except that with `audio_mono` the audio is averaged to one channel and `channels` is 1), IMAGE (`cam u8, w u16, h u16, JPEG`).
+  * Several messages can arrive in one write; read it as a byte stream, not message by message.
   * `t_host` is the UNO Q's clock. `t_us` is the Nano's `micros()`.
