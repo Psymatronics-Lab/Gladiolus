@@ -39,19 +39,21 @@ The electronics are split across three devices:
 USB-C cameras were chosen over MIPI CSI ribbon cables because USB-C cables are flexible and wear-resistant enough to route through the rotating ear housings, and the cameras handle most image processing on-board.
 
 A full bill of materials for the platform is listed below. *Note that common hardware (wires, M2 screws, USB-C cables) are not included.*
->[IMPORTANT] We strongly encourage using [this USB-C cable](https://www.amazon.com/dp/B0DQS6FTX3?ref=ppx_yo2ov_dt_b_fed_asin_title&th=1) or a similar low-profile cable for the two camera wires (the Arduino Nano cable can be arbitrary). This allows for smooth assembly.
+
+>[!IMPORTANT]
+> We strongly encourage using [this USB-C cable](https://www.amazon.com/dp/B0DQS6FTX3?ref=ppx_yo2ov_dt_b_fed_asin_title&th=1) or a similar low-profile cable for the two camera wires (the Arduino Nano cable can be arbitrary). This allows for smooth assembly.
 
 | **Component**                     | **Link**                                                                                                   | **Units** | **Price (at time)** | **Total Price** |
 | --------------------------------- | ---------------------------------------------------------------------------------------------------------- | --------: | ------------------: | --------------: |
 | Arduino UNO Q                     | [Arduino](https://www.arduino.cc/product-uno-q/)                                                           |         1 |              $79.00 |          $79.00 |
 | Arduino Nano ESP32                | [Arduino](https://store-usa.arduino.cc/products/nano-esp32)                                                |         1 |              $18.30 |          $18.30 |
-| USB-C Hub                         | [Amazon](https://www.amazon.com/UGREEN-Ports-Multiple-USB-C-Power/dp/B0D9Q9WCLX/)                          |         1 |              $17.99 |          $17.99 |
+| USB-C Hub                         | [Amazon](https://www.amazon.com/dp/B0DKT8BB4M)                                                             |         1 |              $19.99 |          $19.99 |
 | TK-S037 3g 360° Servo             | [AliExpress](https://www.aliexpress.us/item/3256807606318944.html)                                         |         2 |               $3.56 |           $7.12 |
 | Adafruit I2S MEMS Microphone      | [Adafruit](https://www.adafruit.com/product/6049)                                                          |         2 |               $8.95 |          $17.90 |
 | OV2735 2MP USB Camera             | [Waveshare](https://www.waveshare.com/ov2735-2mp-usb-camera-a.htm)                                         |         2 |              $14.99 |          $29.98 |
 | BNO085 IMU                        | [Adafruit](https://www.adafruit.com/product/4754)                                                          |         1 |              $29.50 |          $29.50 |
 | 20000 mAh Power Bank              | [Amazon](https://www.amazon.com/INIU-Portable-Upgraded-P512-20000mAh/dp/B0FX7T4H7D/)                       |         1 |              $32.99 |          $32.99 |
-|                                   |                                                                                                            |           |     **Total Cost:** |     **$232.78** |
+|                                   |                                                                                                            |           |     **Total Cost:** |     **$234.78** |
 > [!IMPORTANT]
 > We recommend purchasing 270° or 360°, **non-continuous rotation** servos, for decent FOV coverage while maintaining closed-loop servo positioning. The current continuous rotation design requires more manual resetting.
 
@@ -132,7 +134,9 @@ A few starting points in the repository:
 - **Perception.** Recordings and the live message stream can feed object detection, tracking, or range estimation alongside the [SLAM pipeline](Software/slam/).
 - **Testing without hardware.** [`synth.py`](Software/slam/synth.py) writes a synthetic recording with ground truth, for testing the viewer and SLAM.
 
-## Notes
+## Notes and Acknowledgements
+Gladiolus was designed in part for the "Build the Autodesk University 2027 Product" contest, hosted by [Hackster.io](https://www.hackster.io/contests/autodesk-university-2027-product). Thank you to Hackster.io for providing the Arduino UNO Q hardware that was used to design and construct the project.
+
 Gladiolus is in active development. The current firmware and software cover the minimal capabilities from the [project specification](docs/PROJECT_SPEC.md) (capturing, streaming, and storing images and audio) and SLAM from the basic capabilities.
 
 > [!NOTE]
