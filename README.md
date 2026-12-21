@@ -137,3 +137,5 @@ Gladiolus is in active development. The current firmware and software cover the 
 
 > [!NOTE]
 > The ear servos are not handled yet: the cameras are assumed to face forward, with a fixed roll tilt corrected in software. Planned work includes commanding the ears with audiovisual cues, object detection and tracking, range estimation, and eventually autonomous responses to the wearer's task commands.
+
+Gladiolus is released under the [MIT License](LICENSE).
