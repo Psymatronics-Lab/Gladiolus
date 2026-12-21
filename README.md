@@ -38,7 +38,9 @@ The electronics are split across three devices:
 
 USB-C cameras were chosen over MIPI CSI ribbon cables because USB-C cables are flexible and wear-resistant enough to route through the rotating ear housings, and the cameras handle most image processing on-board.
 
-A full bill of materials for the platform is listed below. *Note that common hardware (wires, M2 screws, USB-C cables) is not included until the design is finalized.*
+A full bill of materials for the platform is listed below. *Note that common hardware (wires, M2 screws, USB-C cables) are not included.*
+>[IMPORTANT] We strongly encourage using [this USB-C cable](https://www.amazon.com/dp/B0DQS6FTX3?ref=ppx_yo2ov_dt_b_fed_asin_title&th=1) or a similar low-profile cable for the two camera wires (the Arduino Nano cable can be arbitrary). This allows for smooth assembly.
+
 | **Component**                     | **Link**                                                                                                   | **Units** | **Price (at time)** | **Total Price** |
 | --------------------------------- | ---------------------------------------------------------------------------------------------------------- | --------: | ------------------: | --------------: |
 | Arduino UNO Q                     | [Arduino](https://www.arduino.cc/product-uno-q/)                                                           |         1 |              $79.00 |          $79.00 |
@@ -48,11 +50,13 @@ A full bill of materials for the platform is listed below. *Note that common har
 | Adafruit I2S MEMS Microphone      | [Adafruit](https://www.adafruit.com/product/6049)                                                          |         2 |               $8.95 |          $17.90 |
 | OV2735 2MP USB Camera             | [Waveshare](https://www.waveshare.com/ov2735-2mp-usb-camera-a.htm)                                         |         2 |              $14.99 |          $29.98 |
 | BNO085 IMU                        | [Adafruit](https://www.adafruit.com/product/4754)                                                          |         1 |              $29.50 |          $29.50 |
-| MLX90640 FOV-55 Thermal Camera    | [Waveshare](https://www.waveshare.com/mlx90640-d55-thermal-camera.htm)                                     |         1 |              $54.99 |          $54.99 |
 | 20000 mAh Power Bank              | [Amazon](https://www.amazon.com/INIU-Portable-Upgraded-P512-20000mAh/dp/B0FX7T4H7D/)                       |         1 |              $32.99 |          $32.99 |
-|                                   |                                                                                                            |           |     **Total Cost:** |     **$287.77** |
+|                                   |                                                                                                            |           |     **Total Cost:** |     **$232.78** |
+> [!IMPORTANT]
+> We recommend purchasing 270° or 360°, **non-continuous rotation** servos, for decent FOV coverage while maintaining closed-loop servo positioning. The current continuous rotation design requires more manual resetting.
+
 > [!NOTE]
-> The thermal camera does not affect the core capabilities and can be left out to reduce the cost by about $55. It is not yet supported by the firmware.
+> Buying wider FOV cameras is a good way to boost the overlap of the camera images at close range. Keep in mind the image size, however, to not overwhelm the bandwidth of the Arduino UNO Q.
 
 ## Assembly and Setup
 Assembly and setup have four parts, each documented in detail in its folder:
@@ -132,4 +136,4 @@ A few starting points in the repository:
 Gladiolus is in active development. The current firmware and software cover the minimal capabilities from the [project specification](docs/PROJECT_SPEC.md) (capturing, streaming, and storing images and audio) and SLAM from the basic capabilities.
 
 > [!NOTE]
-> The ear servos and the thermal camera are not handled yet: the cameras are assumed to face forward, with a fixed roll tilt corrected in software. Planned work includes commanding the ears with audiovisual cues, object detection and tracking, range estimation, and eventually autonomous responses to the wearer's task commands.
+> The ear servos are not handled yet: the cameras are assumed to face forward, with a fixed roll tilt corrected in software. Planned work includes commanding the ears with audiovisual cues, object detection and tracking, range estimation, and eventually autonomous responses to the wearer's task commands.
