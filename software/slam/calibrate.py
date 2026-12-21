@@ -3,7 +3,7 @@
 1. Print a checkerboard (e.g. 9x6 inner corners) and measure one square.
 2. Record with receiver.py or viewer.py --record while moving the board around
    in front of the camera: near and far, all corners of the image, tilted.
-3. uv run software/slam/calibrate.py recordings/<dir> --cam 0 --board 9x6 --square 0.025
+3. uv run Software/slam/calibrate.py recordings/<dir> --cam 0 --board 9x6 --square 0.025
 
 Writes (or updates) calib.json, which viewer.py --slam and slam.py read with --calib.
 The calibration is for the images as they arrive (e.g. 320x240): if you change

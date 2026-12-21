@@ -3,8 +3,8 @@
 (or by a fixed --gain-db). Writes audio_enhanced.wav next to the original,
 which is left unchanged.
 
-    uv run software/conversion/enhance_audio.py recordings/<dir>             # one recording
-    uv run software/conversion/enhance_audio.py recordings/*/ --gain-db 30   # several, fixed gain
+    uv run Software/conversion/enhance_audio.py recordings/<dir>             # one recording
+    uv run Software/conversion/enhance_audio.py recordings/*/ --gain-db 30   # several, fixed gain
 
 The Nano sends the microphones' top 16 bits with no gain, so speech arrives
 around -55 to -75 dBFS: far too quiet for laptop speakers.

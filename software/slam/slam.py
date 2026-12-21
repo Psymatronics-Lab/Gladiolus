@@ -21,7 +21,7 @@ Install once with setup_vggt_slam.sh. Offline run over a recording (prints
 progress, and trajectory error if the recording has ground_truth.csv, as
 written by synth.py):
 
-    uv run software/slam/slam.py RECORDING_DIR [--cam 0] [--calib calib.json] [--hfov 75]
+    uv run Software/slam/slam.py RECORDING_DIR [--cam 0] [--calib calib.json] [--hfov 75]
                    [--submap-size 8] [--gpu 0] [--no-imu]
 
 viewer.py --slam uses the Slam class for the live 3D map.
@@ -326,7 +326,7 @@ class _Gpu:
             import vggt_slam.solver as solver_mod
             from vggt.models.vggt import VGGT
         except ImportError as e:
-            raise RuntimeError(f"VGGT-SLAM is not installed ({e}): run software/slam/setup_vggt_slam.sh") from e
+            raise RuntimeError(f"VGGT-SLAM is not installed ({e}): run Software/slam/setup_vggt_slam.sh") from e
         if not torch.cuda.is_available():
             raise RuntimeError("VGGT-SLAM needs an NVIDIA GPU, but PyTorch sees no CUDA device")
         if gpu >= torch.cuda.device_count():

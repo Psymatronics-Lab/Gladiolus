@@ -3,7 +3,7 @@ without the hardware: a textured room, a head walking a figure-eight while
 looking around, the two ear cameras, an IMU mounted at an odd angle, and a
 tone on the left audio channel.
 
-    uv run software/slam/synth.py recordings/synth [--seconds 60] [--hfov 75]
+    uv run Software/slam/synth.py recordings/synth [--seconds 60] [--hfov 75]
 
 The folder has the same layout the receiver records (cam0/, cam1/, pose.csv,
 audio.wav, hello.json), plus ground_truth.csv with cam0's true position.

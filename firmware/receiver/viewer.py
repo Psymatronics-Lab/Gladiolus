@@ -1,10 +1,10 @@
 """Gladiolus viewer: both cameras, live audio, the IMU and (with --slam) the
 VGGT-SLAM map, in one native window. No browser.
 
-    uv run firmware/receiver/viewer.py 14:B5:CD:EA:D6:2D                      # live from the UNO Q
-    uv run firmware/receiver/viewer.py 14:B5:CD:EA:D6:2D --slam               # ... with SLAM on the GPU
-    uv run firmware/receiver/viewer.py 14:B5:CD:EA:D6:2D --record recordings  # ... and record
-    uv run firmware/receiver/viewer.py --replay recordings/<dir> --loop [--slam]  # replay a recording
+    uv run Firmware/receiver/viewer.py 14:B5:CD:EA:D6:2D                      # live from the UNO Q
+    uv run Firmware/receiver/viewer.py 14:B5:CD:EA:D6:2D --slam               # ... with SLAM on the GPU
+    uv run Firmware/receiver/viewer.py 14:B5:CD:EA:D6:2D --record recordings  # ... and record
+    uv run Firmware/receiver/viewer.py --replay recordings/<dir> --loop [--slam]  # replay a recording
 
 Keys: M mute · + / - volume · S snapshot · Q or Esc quit.
 Map (with --slam): drag to orbit · right-drag or shift-drag to pan · wheel to
@@ -48,8 +48,8 @@ from receiver import Receiver, Recorder, require_bluetooth  # noqa: E402  (also 
 
 import protocol  # noqa: E402
 
-# SLAM lives with the other PC software, in software/slam/ (imported only with --slam).
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "software", "slam"))
+# SLAM lives with the other PC software, in Software/slam/ (imported only with --slam).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Software", "slam"))
 
 log = logging.getLogger("viewer")
 

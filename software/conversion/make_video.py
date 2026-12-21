@@ -1,8 +1,8 @@
 """Turns a recording's camera frames into an MP4 video, with its audio.
 
-    uv run software/conversion/make_video.py recordings/<dir>              # both cameras side by side
-    uv run software/conversion/make_video.py recordings/<dir> --cam 0      # one camera
-    uv run software/conversion/make_video.py recordings/*/ --no-audio      # several, silent
+    uv run Software/conversion/make_video.py recordings/<dir>              # both cameras side by side
+    uv run Software/conversion/make_video.py recordings/<dir> --cam 0      # one camera
+    uv run Software/conversion/make_video.py recordings/*/ --no-audio      # several, silent
 
 Writes video.mp4 (or video_cam<N>.mp4) into the recording folder. Frames are
 placed by the time the UNO Q stamped on them, so a dropped frame shows as the
