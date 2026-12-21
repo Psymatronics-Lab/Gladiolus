@@ -111,52 +111,66 @@ SLAM additionally needs an NVIDIA GPU (Ampere or newer recommended, about 6 GB o
 firmware/receiver/setup_vggt_slam.sh
 ```
 
-The script creates `.venv` from the system Python 3.12 if it doesn't exist yet, clones VGGT-SLAM 2.0, its VGGT fork and SALAD into `third_party/` at pinned commits, and installs them with CUDA PyTorch 2.3.1. It skips VGGT-SLAM's optional open-set object detection (SAM 3, Perception Encoder). Model weights (about 5 GB) download into `~/.cache/torch/hub` on the first run. For GPUs that CUDA 12.1 doesn't support, such as the RTX 50 series, pick a newer PyTorch: `TORCH_PKGS="torch==2.7.1 torchvision==0.22.1" TORCH_INDEX=https://download.pytorch.org/whl/cu128 firmware/receiver/setup_vggt_slam.sh`. Without the GPU stack, everything except SLAM still works; use `--no-slam` with the live view.
+The script creates `.venv` from the system Python 3.12 if it doesn't exist yet, clones VGGT-SLAM 2.0, its VGGT fork and SALAD into `third_party/` at pinned commits, and installs them with CUDA PyTorch 2.3.1. It skips VGGT-SLAM's optional open-set object detection (SAM 3, Perception Encoder). Model weights (about 5 GB) download into `~/.cache/torch/hub` on the first run. For GPUs that CUDA 12.1 doesn't support, such as the RTX 50 series, pick a newer PyTorch: `TORCH_PKGS="torch==2.7.1 torchvision==0.22.1" TORCH_INDEX=https://download.pytorch.org/whl/cu128 firmware/receiver/setup_vggt_slam.sh`. Without the GPU stack, everything except SLAM still works: run the viewer without `--slam`.
 
-### Stream viewer (no SLAM)
+### Pairing with the UNO Q (Linux, one time)
 
-A native window with both cameras and live audio: no SLAM, no GPU, no browser. Each frame is drawn as soon as it arrives.
+The viewer opens a plain RFCOMM socket to channel 1, so the PC only needs to be paired with the UNO Q and trust it. Don't "connect" it in the system's Bluetooth settings: that would start audio profiles instead of the data link.
+
+1. **On the UNO Q** (over SSH), start `main.py` and make the board pairable. Keep this `bluetoothctl` open until pairing is done, because it answers the pairing request:
+   ```
+   bluetoothctl
+   [bluetooth]# remove 50:EE:32:85:60:0D      # this PC's old pairing, if any (run `bluetoothctl show` on the PC for its address)
+   [bluetooth]# agent NoInputNoOutput
+   [bluetooth]# default-agent
+   [bluetooth]# power on
+   [bluetooth]# pairable on
+   [bluetooth]# discoverable on
+   ```
+2. **On this PC:**
+   ```
+   bluetoothctl
+   [bluetooth]# remove 14:B5:CD:EA:D6:2D      # an old pairing, if any ("not available" is fine)
+   [bluetooth]# agent on
+   [bluetooth]# default-agent
+   [bluetooth]# scan on                       # wait until the UNO Q's address appears
+   [bluetooth]# scan off
+   [bluetooth]# pair 14:B5:CD:EA:D6:2D        # answer "yes" if asked to confirm a passkey, on either side
+   [bluetooth]# trust 14:B5:CD:EA:D6:2D
+   [bluetooth]# info 14:B5:CD:EA:D6:2D        # Paired: yes, Trusted: yes; no Audio Sink, Handsfree or Headset UUIDs
+   [bluetooth]# quit
+   ```
+3. **On the UNO Q:** `discoverable off`, then `quit`.
+4. **Test:** `uv run firmware/receiver/viewer.py 14:B5:CD:EA:D6:2D`. The bottom bar should say `link: connected` within a few seconds, and the UNO Q's status line `receiver=connected`.
+
+If `pair` fails with `AuthenticationFailed`, one side still holds an old key: run `remove` on both sides and pair again. If `info` lists audio UUIDs, the board's Bluetooth audio is still on: turn it off (see UNO Q above), then `remove` and pair again, because the list of services is read only when pairing. `Connection refused` from the viewer means `main.py` isn't running on the UNO Q, or Bluetooth was restarted after it started (restart `main.py`).
+
+### Viewer
+
+One native window with both cameras, live audio, the IMU and, with `--slam`, the VGGT-SLAM map. No browser.
 
 ```bash
 uv run firmware/receiver/viewer.py AA:BB:CC:DD:EE:FF                      # live from the UNO Q
-uv run firmware/receiver/viewer.py AA:BB:CC:DD:EE:FF --record recordings  # live, and record too
-uv run firmware/receiver/viewer.py --replay recordings/<dir> --loop        # replay a recording
+uv run firmware/receiver/viewer.py AA:BB:CC:DD:EE:FF --slam               # ... with SLAM on the GPU
+uv run firmware/receiver/viewer.py AA:BB:CC:DD:EE:FF --record recordings  # ... and record too
+uv run firmware/receiver/viewer.py --replay recordings/<dir> --loop        # replay a recording (add --slam for the map)
 ```
 
-* **Keys:** M mute, + / - volume, S save a PNG snapshot of both cameras, Q or Esc quit.
+* **Keys:** M mute, + / - volume, S snapshot (both cameras and the whole window, as PNGs), Q or Esc quit.
 * **Under each camera:** frames per second received against the rate the UNO Q sends (green when they match), the frame count, and how often the gap between frames was more than twice the expected one.
 * **Bottom bar:** link state and throughput, left/right audio levels, the audio buffer and any audio lost on the way, and the IMU's yaw, pitch and roll.
+* **With `--slam`:** the cameras stack on the left and the map fills a panel on the right:
+  * coloured map points (a sample of the dense map), the keyframe trajectory, the latest keyframe's camera, and a constant-velocity forecast of the next second;
+  * VGGT-SLAM's state, keyframes waiting for the next submap, submaps and loop closures, GPU time per submap and the IMU calibration;
+  * the SLAM camera shows the corners used to pick keyframes;
+  * drag to orbit, right-drag or shift-drag to pan, wheel to zoom; T top view, F follow the camera, H colour by height, V reset the view, X reset the map.
+  * SLAM runs in its own thread: video and audio keep going while the GPU works. The models load on the first frame (the window shows the progress), and the first run downloads about 5 GB.
+* **SLAM options:** `--slam-cam 1` uses the right camera, `--gpu 1` the second GPU, `--submap-size 8` the keyframes per submap (smaller updates the map more often, larger gives VGGT more context), `--calib calib.json` a camera calibration.
 * **Finding dropped frames:** if the viewer shows fewer frames than the UNO Q's `fps`, they were lost before reaching this PC. Read the UNO Q's status line (see UNO Q above):
   * `dropped/s: images` above 0 with low `sent`: Bluetooth is falling behind. Check that the board's Bluetooth audio is off, then lower `fps`, `output_size` or `jpeg_quality` in `config.py`.
   * `cam0`/`cam1` below `fps`: the cameras are delivering fewer frames.
 * **Stalls:** once connected, the viewer keeps the link open through a stall instead of reconnecting; the camera labels show "no frame for … s" meanwhile. If the data link connects but then stalls every time, the board's Bluetooth audio profiles are probably still on (see UNO Q above).
 * `--scale 3` makes the window bigger; `--no-audio` turns playback off.
-
-### Live view (web page)
-
-```bash
-uv run firmware/receiver/live.py AA:BB:CC:DD:EE:FF                     # live from the UNO Q
-uv run firmware/receiver/live.py AA:BB:CC:DD:EE:FF --record recordings # live, and record too
-uv run firmware/receiver/live.py --replay recordings/<dir> --loop      # replay a recording
-```
-
-Then open http://localhost:8080. The page shows:
-
-* **Both camera streams.** The SLAM camera has the corners used for keyframe selection drawn on top.
-* **Live audio.** Playback is off until you press Play (browsers require a click). Audio is only sent to the page while it plays.
-* **The headset pose from the IMU,** as a 3D model. **Zero** shows the orientation relative to the moment you pressed it.
-* **The SLAM map:** coloured map points (a sample of the dense map), the keyframe trajectory, the latest keyframe's camera, and a constant-velocity forecast of the next second. Drag to orbit, shift-drag or right-drag to pan, scroll to zoom, double-click to reset the view.
-* **The full dense map** is in VGGT-SLAM's own 3D viewer at http://localhost:8081.
-
-Options:
-
-* `--slam-cam 1` runs SLAM on the right camera instead.
-* `--no-slam` turns SLAM off (or use the stream viewer above).
-* `--calib calib.json` uses a camera calibration (see below).
-* `--gpu 1` runs VGGT-SLAM on the second GPU.
-* `--submap-size 8` sets the keyframes per submap: smaller updates the map more often, larger gives VGGT more context per batch.
-* `--viser-port 8081` moves VGGT-SLAM's 3D viewer; `0` turns it off.
-* `--port` changes the web port.
 
 ### Recording only
 
@@ -173,7 +187,7 @@ Each connection is saved to `recordings/<timestamp>/`. If audio packets are drop
 * **Keyframes:** optical flow on the CPU makes a frame a keyframe once the view has moved about 8% of the image width.
 * **Submaps:** every 8 new keyframes, plus one shared with the previous submap, go through the VGGT transformer in one batch. It predicts the cameras and a dense depth map for each keyframe, in about 0.6–1.3 s on an RTX A4500.
 * **Pose graph:** submaps are joined in an SL(4) pose graph (GTSAM). SALAD image retrieval detects revisited places and closes loops, which corrects the whole trajectory.
-* **The IMU is optional** and only sets "up": after enough head turns, the rotation between the IMU and the camera is estimated from the keyframes, the page shows "IMU calibrated", and the map is shown gravity-aligned.
+* **The IMU is optional** and only sets "up": after enough head turns, the rotation between the IMU and the camera is estimated from the keyframes, the viewer shows "IMU up: calibrated", and the map is shown gravity-aligned.
 * **Square pixels:** the UNO Q squeezes the 16:9 capture into 320×240. SLAM stretches each frame back to 16:9 before VGGT, using `capture_size` from the UNO Q's hello message (or the calibration). VGGT estimates the focal length itself, so no calibration is needed. A calibration still helps by undistorting the image.
 * **Limits:**
   * The pose updates in steps, once per submap (every few seconds while walking), not every frame.
@@ -182,7 +196,7 @@ Each connection is saved to `recordings/<timestamp>/`. If audio packets are drop
   * If the GPU falls behind, the oldest waiting keyframes are skipped.
   * If a submap fails (for example, the GPU runs out of memory), the map is reset.
 * **Synthetic test** (60 s figure-eight walk, `synth.py`): one continuous map of 126 keyframes over the whole 17.5 m path, 8 loop closures, 0.56 m RMS error after scale alignment, no resets. The previous ORB SLAM tracked 162 of the 300 frames on the same data, with 4 resets, and its longest map covered 5.3 m.
-* **Offline run with a report:** `uv run firmware/receiver/slam.py recordings/<dir> [--calib calib.json] [--no-imu] [--gpu 0] [--viser-port 8081]`. With `--viser-port`, the dense map stays open in the browser at the end.
+* **Offline run with a report:** `uv run firmware/receiver/slam.py recordings/<dir> [--calib calib.json] [--no-imu] [--gpu 0]`. To watch the map being built instead, replay the recording in the viewer with `--slam`.
 * **Synthetic test data:** `uv run firmware/receiver/synth.py recordings/synth` renders a textured room seen from a walking head. It writes ground truth, so `slam.py` also prints the trajectory error.
 
 ### Camera calibration (optional)
@@ -197,7 +211,7 @@ SLAM doesn't need a calibration, but with one it undistorts the images before VG
 uv run firmware/receiver/calibrate.py recordings/<dir> --cam 0 --board 9x6 --square 0.025
 ```
 
-This writes `calib.json`. Pass it to the live view with `--calib calib.json`. Calibrate again if you change `output_size` on the UNO Q.
+This writes `calib.json`. Pass it to the viewer with `--slam --calib calib.json`. Calibrate again if you change `output_size` on the UNO Q.
 
 ## Wire protocols
 

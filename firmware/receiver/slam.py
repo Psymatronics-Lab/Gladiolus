@@ -22,9 +22,9 @@ progress, and trajectory error if the recording has ground_truth.csv, as
 written by synth.py):
 
     python slam.py RECORDING_DIR [--cam 0] [--calib calib.json] [--hfov 75]
-                   [--submap-size 8] [--gpu 0] [--viser-port 8081] [--no-imu]
+                   [--submap-size 8] [--gpu 0] [--no-imu]
 
-live.py uses the Slam class for the real-time web view.
+viewer.py --slam uses the Slam class for the live 3D map.
 """
 from __future__ import annotations
 
@@ -267,7 +267,7 @@ class KeyframeSelector:
     """Keyframe choice by optical flow, as VGGT-SLAM's own FrameTracker: a frame
     becomes a keyframe once corners tracked from the last keyframe have moved
     `min_disparity` pixels on average. Also returns the tracked corners, for
-    the feature overlay in the live view."""
+    the feature overlay in the viewer."""
 
     LK = dict(winSize=(21, 21), maxLevel=3,
               criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01))
@@ -303,24 +303,24 @@ SALAD_URL = "https://github.com/serizba/salad/releases/download/v1.0.0/dino_sala
 
 
 class _NoViewer:
-    """Stands in for VGGT-SLAM's viser viewer when it is turned off."""
+    """Stands in for VGGT-SLAM's viser viewer (a web page): viewer.py draws the map instead."""
 
 
 class _Gpu:
     """The networks, loaded once per process. A map reset starts a new
-    VGGT-SLAM Solver but reuses the loaded networks and the viser server."""
+    VGGT-SLAM Solver but reuses the loaded networks."""
 
     _lock = threading.Lock()
     _inst: _Gpu | None = None
 
     @classmethod
-    def get(cls, gpu: int, viser_port: int) -> _Gpu:
+    def get(cls, gpu: int) -> _Gpu:
         with cls._lock:
             if cls._inst is None:
-                cls._inst = cls(gpu, viser_port)
+                cls._inst = cls(gpu)
             return cls._inst
 
-    def __init__(self, gpu: int, viser_port: int):
+    def __init__(self, gpu: int):
         try:
             import torch
             import vggt_slam.solver as solver_mod
@@ -341,24 +341,13 @@ class _Gpu:
         model.load_state_dict(torch.hub.load_state_dict_from_url(VGGT_URL, map_location="cpu"))
         self.model = model.eval().to(torch.bfloat16).to(f"cuda:{gpu}")  # as VGGT-SLAM's main_realtime.py
         self.retrieval = solver_mod.ImageRetrieval()
-        if viser_port:
-            from vggt_slam.viewer import Viewer
-            self.viewer = Viewer(port=viser_port)
-        else:
-            self.viewer = _NoViewer()
         log.info("VGGT-SLAM ready")
 
     def new_solver(self, cfg: SlamConfig):
         sm = self.solver_mod
-        sm.Viewer = lambda: self.viewer  # Solver() would otherwise start a new viser server
+        sm.Viewer = _NoViewer  # Solver() would otherwise start viser's web server
         sm.ImageRetrieval = lambda: self.retrieval  # ... and reload SALAD
-        server = getattr(self.viewer, "server", None)
-        if server is not None:
-            server.scene.reset()
-            self.viewer.submap_frames.clear()
-            self.viewer.submap_frustums.clear()
-        return sm.Solver(init_conf_threshold=cfg.conf_threshold, lc_thres=cfg.lc_thres,
-                         vis_voxel_size=cfg.vis_voxel_size)
+        return sm.Solver(init_conf_threshold=cfg.conf_threshold, lc_thres=cfg.lc_thres)
 
 
 # ------------------------------------------------------------------- SLAM ----
@@ -372,8 +361,6 @@ class SlamConfig:
     lc_thres: float = 0.95            # loop-closure retrieval threshold (VGGT-SLAM's default)
     max_loops: int = 1                # loop closures per submap: 1, or 0 to turn loop closure off
     gpu: int = 0                      # CUDA device index
-    viser_port: int = 8081            # VGGT-SLAM's own dense 3D viewer; 0 turns it off
-    vis_voxel_size: float | None = None  # thin the viser point cloud (e.g. 0.01); None keeps all
     points_per_frame: int = 1500      # map points per keyframe for the web view
     use_imu: bool = True
     blocking: bool = False            # run submaps inline (offline runs) instead of on a thread
@@ -384,7 +371,7 @@ class Slam:
     def __init__(self, cam: CameraModel, cfg: SlamConfig | None = None):
         self.cam = cam
         self.cfg = cfg or SlamConfig()
-        self.gpu = _Gpu.get(self.cfg.gpu, self.cfg.viser_port)
+        self.gpu = _Gpu.get(self.cfg.gpu)
         self.imu = ImuBuffer()
         self.lock = threading.RLock()  # the solver and everything derived from it
         self.busy = threading.Lock()   # held while a submap is on the GPU
@@ -497,11 +484,6 @@ class Slam:
                 solver.add_points(preds)
                 solver.graph.optimize()
                 loop = len(preds.get("detected_loops", [])) > 0
-                if self.cfg.viser_port:
-                    if loop:
-                        solver.update_all_submap_vis()
-                    else:
-                        solver.update_latest_submap_vis()
                 self._update(solver)
                 self.submap_s = time.perf_counter() - t0
                 log.info("submap %d: %d keyframes in %.2f s%s", self.n_submaps, len(paths),
@@ -720,8 +702,6 @@ def main():
     ap.add_argument("--submap-size", type=int, default=SlamConfig.submap_size)
     ap.add_argument("--max-loops", type=int, default=SlamConfig.max_loops, help="1, or 0 to turn loop closure off")
     ap.add_argument("--gpu", type=int, default=0, help="CUDA device index")
-    ap.add_argument("--viser-port", type=int, default=0,
-                    help="show VGGT-SLAM's dense 3D viewer on this port, and keep it open at the end")
     ap.add_argument("--no-imu", action="store_true")
     ap.add_argument("--save", help="write the keyframe trajectory to this CSV")
     args = ap.parse_args()
@@ -730,7 +710,7 @@ def main():
     frames, imu, hello = load_recording(args.recording, args.cam)
     cam = camera_for(hello, args.cam, args.calib, args.hfov)
     slam = Slam(cam, SlamConfig(submap_size=args.submap_size, max_loops=args.max_loops, gpu=args.gpu,
-                                viser_port=args.viser_port, use_imu=not args.no_imu, blocking=True))
+                                use_imu=not args.no_imu, blocking=True))
     print(f"{len(frames)} frames, {len(imu)} IMU samples")
     j = 0
     t_start = time.perf_counter()
@@ -769,13 +749,6 @@ def main():
             w.writerow(["t", "x", "y", "z", "qw", "qx", "qy", "qz"])
             for t, C, Rwc in all_traj:
                 w.writerow([f"{t:.3f}", *C.round(5), *rot_to_quat(Rwc).round(6)])
-    if args.viser_port:
-        print(f"dense map at http://localhost:{args.viser_port}; Ctrl-C to quit")
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass
 
 
 if __name__ == "__main__":

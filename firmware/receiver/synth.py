@@ -1,4 +1,4 @@
-"""Writes a synthetic Gladiolus recording for testing slam.py and live.py
+"""Writes a synthetic Gladiolus recording for testing slam.py and viewer.py
 without the hardware: a textured room, a head walking a figure-eight while
 looking around, the two ear cameras, an IMU mounted at an odd angle, and a
 tone on the left audio channel.

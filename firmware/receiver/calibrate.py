@@ -1,11 +1,11 @@
 """Camera calibration from a recording of a checkerboard, for better SLAM.
 
 1. Print a checkerboard (e.g. 9x6 inner corners) and measure one square.
-2. Record with receiver.py or live.py --record while moving the board around
+2. Record with receiver.py or viewer.py --record while moving the board around
    in front of the camera: near and far, all corners of the image, tilted.
 3. python calibrate.py recordings/<dir> --cam 0 --board 9x6 --square 0.025
 
-Writes (or updates) calib.json, which live.py and slam.py read with --calib.
+Writes (or updates) calib.json, which viewer.py --slam and slam.py read with --calib.
 The calibration is for the images as they arrive (e.g. 320x240): if you change
 output_size on the UNO Q, calibrate again.
 """

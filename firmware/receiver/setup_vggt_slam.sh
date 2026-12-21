@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs VGGT-SLAM 2.0 and its CUDA PyTorch stack into the repo's uv venv (.venv),
-# for slam.py and live.py. Needs an NVIDIA GPU, its driver, git and uv.
+# for slam.py and viewer.py --slam. Needs an NVIDIA GPU, its driver, git and uv.
 #
 #   firmware/receiver/setup_vggt_slam.sh
 #
@@ -68,7 +68,7 @@ echo "== checking the GPU"
 import socket
 import torch
 if not hasattr(socket, "AF_BLUETOOTH"):
-    print("warning: this Python has no Bluetooth sockets, so live.py can only replay recordings. "
+    print("warning: this Python has no Bluetooth sockets, so viewer.py can only replay recordings. "
           "Delete .venv and run this script again to rebuild it from the system Python.")
 if not torch.cuda.is_available():
     raise SystemExit("PyTorch cannot see a CUDA GPU: check the NVIDIA driver, or set TORCH_INDEX/TORCH_PKGS")
