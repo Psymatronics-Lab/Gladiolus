@@ -35,7 +35,7 @@ def require_bluetooth() -> None:
     sockets (e.g. the Python builds uv downloads)."""
     if not hasattr(socket, "AF_BLUETOOTH"):
         raise SystemExit(f"This Python ({sys.executable}) has no Bluetooth sockets (socket.AF_BLUETOOTH). "
-                         "Use the system Python: rm -rf .venv, then run firmware/receiver/setup_vggt_slam.sh "
+                         "Use the system Python: rm -rf .venv, then run software/slam/setup_vggt_slam.sh "
                          "(or: uv venv --python-preference only-system).")
 
 

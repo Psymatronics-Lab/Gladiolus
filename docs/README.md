@@ -11,9 +11,11 @@ Nano ESP32 ───USB serial──┐
 
 | Folder | Runs on | What it does |
 |---|---|---|
-| `nano/gladiolus_nano/` | Nano ESP32 | Reads pose (BNO085, full UART/SHTP) and stereo audio (I2S), sends framed packets over USB |
-| `unoq/` | UNO Q (App Lab app) | Reads the Nano and both cameras, levels and JPEG-encodes frames, streams everything over Bluetooth |
-| `receiver/` | Other computer | Connects over Bluetooth, records `cam*/`, `pose.csv`, `audio.wav` |
+| `firmware/nano/gladiolus_nano/` | Nano ESP32 | Reads pose (BNO085, full UART/SHTP) and stereo audio (I2S), sends framed packets over USB |
+| `firmware/unoq/` | UNO Q (App Lab app) | Reads the Nano and both cameras, levels and JPEG-encodes frames, streams everything over Bluetooth |
+| `firmware/receiver/` | Other computer | Connects over Bluetooth, records `cam*/`, `pose.csv`, `audio.wav`; the live viewer |
+| `software/slam/` | Other computer (NVIDIA GPU) | VGGT-SLAM mapping, its installer, camera calibration, synthetic test data |
+| `software/conversion/` | Other computer | Turns recordings into usable media: louder audio, MP4 video |
 
 The ear motors are not handled yet. The cameras are assumed to face forward with a fixed roll tilt, which is corrected in software.
 
@@ -96,11 +98,11 @@ python3 main.py                # or launch the app from Arduino App Lab
 
 ## 3. Receiver
 
-All receiver tools are in `firmware/receiver/`. Set them up once with uv, from the repo root:
+The receiver and viewer are in `firmware/receiver/`. SLAM and the conversion tools are PC software, in `software/`. Set them up once with uv, from the repo root:
 
 ```bash
 uv venv --python-preference only-system --python 3.12
-uv pip install -r firmware/receiver/requirements.txt
+uv pip install -r firmware/receiver/requirements.txt -r software/requirements.txt
 ```
 
 This works on Linux and Windows using Python's built-in Bluetooth sockets; macOS is not supported.
@@ -108,10 +110,10 @@ This works on Linux and Windows using Python's built-in Bluetooth sockets; macOS
 SLAM additionally needs an NVIDIA GPU (Ampere or newer recommended, about 6 GB of free memory) and VGGT-SLAM, installed once with:
 
 ```bash
-firmware/receiver/setup_vggt_slam.sh
+software/slam/setup_vggt_slam.sh
 ```
 
-The script creates `.venv` from the system Python 3.12 if it doesn't exist yet, clones VGGT-SLAM 2.0, its VGGT fork and SALAD into `third_party/` at pinned commits, and installs them with CUDA PyTorch 2.3.1. It skips VGGT-SLAM's optional open-set object detection (SAM 3, Perception Encoder). Model weights (about 5 GB) download into `~/.cache/torch/hub` on the first run. For GPUs that CUDA 12.1 doesn't support, such as the RTX 50 series, pick a newer PyTorch: `TORCH_PKGS="torch==2.7.1 torchvision==0.22.1" TORCH_INDEX=https://download.pytorch.org/whl/cu128 firmware/receiver/setup_vggt_slam.sh`. Without the GPU stack, everything except SLAM still works: run the viewer without `--slam`.
+The script creates `.venv` from the system Python 3.12 if it doesn't exist yet, clones VGGT-SLAM 2.0, its VGGT fork and SALAD into `third_party/` at pinned commits, and installs them with CUDA PyTorch 2.3.1. It skips VGGT-SLAM's optional open-set object detection (SAM 3, Perception Encoder). Model weights (about 5 GB) download into `~/.cache/torch/hub` on the first run. For GPUs that CUDA 12.1 doesn't support, such as the RTX 50 series, pick a newer PyTorch: `TORCH_PKGS="torch==2.7.1 torchvision==0.22.1" TORCH_INDEX=https://download.pytorch.org/whl/cu128 software/slam/setup_vggt_slam.sh`. Without the GPU stack, everything except SLAM still works: run the viewer without `--slam`.
 
 ### Pairing with the UNO Q (Linux, one time)
 
@@ -180,6 +182,15 @@ uv run firmware/receiver/receiver.py AA:BB:CC:DD:EE:FF --out recordings --show
 
 Each connection is saved to `recordings/<timestamp>/`. If audio packets are dropped, the receiver fills the gaps with silence so the audio stays aligned. To feed data into the downstream stack, iterate `Receiver(sock).messages()`.
 
+`audio.wav` is very quiet, around −55 to −75 dBFS, because the Nano applies no gain. That's audible on headphones but not on laptop speakers. To make a louder copy, run `uv run software/conversion/enhance_audio.py recordings/<dir>`. It cuts the rumble below 80 Hz, boosts the loudest peak to −1 dBFS and writes `audio_enhanced.wav` next to the original. Use `--gain-db 30` for a fixed boost instead, and `--highpass 0` to keep the low frequencies.
+
+To turn a recording into a video, run `uv run software/conversion/make_video.py recordings/<dir>`. It writes `video.mp4` into the recording folder, with both cameras side by side and the audio added:
+* **Audio:** uses `audio_enhanced.wav` if it exists, otherwise `audio.wav`. Run `enhance_audio.py` first for audible sound.
+* **Timing:** frames are placed by the time the UNO Q stamped on them, so a dropped frame shows as the previous one held, and the video stays in step with the audio.
+* **Options:** `--cam 0` for one camera, `--fps`, `--scale`, `--no-audio`.
+
+ffmpeg comes with the `imageio-ffmpeg` package, so nothing else needs installing.
+
 ### SLAM
 
 `slam.py` runs [VGGT-SLAM 2.0](https://github.com/MIT-SPARK/VGGT-SLAM) (MIT SPARK, RSS 2026) on an NVIDIA GPU, on one camera:
@@ -196,8 +207,8 @@ Each connection is saved to `recordings/<timestamp>/`. If audio packets are drop
   * If the GPU falls behind, the oldest waiting keyframes are skipped.
   * If a submap fails (for example, the GPU runs out of memory), the map is reset.
 * **Synthetic test** (60 s figure-eight walk, `synth.py`): one continuous map of 126 keyframes over the whole 17.5 m path, 8 loop closures, 0.56 m RMS error after scale alignment, no resets. The previous ORB SLAM tracked 162 of the 300 frames on the same data, with 4 resets, and its longest map covered 5.3 m.
-* **Offline run with a report:** `uv run firmware/receiver/slam.py recordings/<dir> [--calib calib.json] [--no-imu] [--gpu 0]`. To watch the map being built instead, replay the recording in the viewer with `--slam`.
-* **Synthetic test data:** `uv run firmware/receiver/synth.py recordings/synth` renders a textured room seen from a walking head. It writes ground truth, so `slam.py` also prints the trajectory error.
+* **Offline run with a report:** `uv run software/slam/slam.py recordings/<dir> [--calib calib.json] [--no-imu] [--gpu 0]`. To watch the map being built instead, replay the recording in the viewer with `--slam`.
+* **Synthetic test data:** `uv run software/slam/synth.py recordings/synth` renders a textured room seen from a walking head. It writes ground truth, so `slam.py` also prints the trajectory error.
 
 ### Camera calibration (optional)
 
@@ -208,7 +219,7 @@ SLAM doesn't need a calibration, but with one it undistorts the images before VG
 3. Run:
 
 ```bash
-uv run firmware/receiver/calibrate.py recordings/<dir> --cam 0 --board 9x6 --square 0.025
+uv run software/slam/calibrate.py recordings/<dir> --cam 0 --board 9x6 --square 0.025
 ```
 
 This writes `calib.json`. Pass it to the viewer with `--slam --calib calib.json`. Calibrate again if you change `output_size` on the UNO Q.

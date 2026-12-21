@@ -33,6 +33,7 @@ import logging
 import math
 import os
 import socket
+import sys
 import threading
 import time
 import wave
@@ -46,6 +47,9 @@ import pygame  # noqa: E402
 from receiver import Receiver, Recorder, require_bluetooth  # noqa: E402  (also puts protocol.py on the path)
 
 import protocol  # noqa: E402
+
+# SLAM lives with the other PC software, in software/slam/ (imported only with --slam).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "software", "slam"))
 
 log = logging.getLogger("viewer")
 

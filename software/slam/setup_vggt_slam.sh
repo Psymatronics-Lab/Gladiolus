@@ -2,7 +2,7 @@
 # Installs VGGT-SLAM 2.0 and its CUDA PyTorch stack into the repo's uv venv (.venv),
 # for slam.py and viewer.py --slam. Needs an NVIDIA GPU, its driver, git and uv.
 #
-#   firmware/receiver/setup_vggt_slam.sh
+#   software/slam/setup_vggt_slam.sh
 #
 # Sources are cloned into third_party/ at pinned commits. VGGT-SLAM's optional
 # open-set object detection (SAM 3, Perception Encoder) is not installed.
@@ -12,7 +12,7 @@
 # Override the PyTorch build for GPUs that the default CUDA 12.1 build doesn't
 # support (e.g. RTX 50-series needs CUDA 12.8):
 #   TORCH_PKGS="torch==2.7.1 torchvision==0.22.1" \
-#   TORCH_INDEX=https://download.pytorch.org/whl/cu128 firmware/receiver/setup_vggt_slam.sh
+#   TORCH_INDEX=https://download.pytorch.org/whl/cu128 software/slam/setup_vggt_slam.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
